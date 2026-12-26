@@ -1,6 +1,7 @@
 '无黄框、无闪烁屏幕捕获 —— 直接采用 成熟游戏自动化方案 的"最兼容"做法。'
 from __future__ import annotations
 
+import ctypes
 import threading
 import time
 from dataclasses import dataclass
@@ -11,7 +12,8 @@ import cv2
 import win32gui
 import win32ui
 
-from winenv import client_rect_on_screen
+from config import background_enabled
+from winenv import client_rect_on_screen, game_available
 from runtime_guard import dev_log
 
 NORM_W = 1920
@@ -142,18 +144,18 @@ class RegionFrame:
 
 
 class GameCapture:
-    '游戏客户区捕获:GDI BitBlt(SRCCOPY,无 CAPTUREBLT)。'
+    '前台用 BitBlt；后台从游戏窗口自身获取整帧，多区域共用一次截图。'
 
     def __init__(self, hwnd: int) -> None:
         self.hwnd = hwnd
-        self.mode = "bitblt"
+        self.mode = "printwindow" if background_enabled() else "bitblt"
+        self._capture_failed = False
         self._desktop = None
         self._src_dc = None
         self._mfc = None
         self._res = {}
         self._res_last_used = {}
         self._next_res_sweep = 0.0
-        self._last: np.ndarray | None = None
         self._canvas: np.ndarray | None = None
 
         self._last_region_metrics = RegionCaptureMetrics()
@@ -171,8 +173,7 @@ class GameCapture:
         return False
 
     def start(self) -> str:
-        self.mode = "bitblt"
-        dev_log("capture: 启用 GDI BitBlt(SRCCOPY,无 CAPTUREBLT;无黄框、无闪烁、全界面稳定)")
+        dev_log(f"capture: 启用 {self.mode}")
         return self.mode
 
     def rebind(self, hwnd: int) -> None:
@@ -183,7 +184,7 @@ class GameCapture:
         old = self.hwnd
         self.hwnd = hwnd
 
-        self._last = None
+        self._capture_failed = False
         self._canvas = None
         dev_log(f"capture: 游戏窗口重绑定 {old} -> {hwnd}")
 
@@ -220,11 +221,11 @@ class GameCapture:
             return
         mem, bmp = pair
         try:
-            win32gui.DeleteObject(bmp.GetHandle())
+            mem.DeleteDC()
         except Exception:
             pass
         try:
-            mem.DeleteDC()
+            win32gui.DeleteObject(bmp.GetHandle())
         except Exception:
             pass
 
@@ -250,18 +251,53 @@ class GameCapture:
             bits = bmp.GetBitmapBits(True)
         return np.frombuffer(bits, np.uint8).reshape(rh, rw, 4)[:, :, :3]
 
-    def grab(self) -> np.ndarray | None:
-        '整客户区 BGR(H×W×3)。'
-        x, y, w, h = client_rect_on_screen(self.hwnd)
-        if w <= 0 or h <= 0:
-            return self._last
+    def _print_window(self, hwnd, w, h):
+        mem, bmp = self._ensure(w, h)
+        hdc = mem.GetSafeHdc()
+        # 优先 PW_CLIENTONLY | PW_RENDERFULLCONTENT，部分窗口只支持 PW_CLIENTONLY。
+        for flags in (3, 1):
+            win32gui.PatBlt(hdc, 0, 0, w, h, win32con.BLACKNESS)
+            if not ctypes.windll.user32.PrintWindow(ctypes.c_void_p(hwnd), ctypes.c_void_p(hdc), flags):
+                continue
+            pixels = np.frombuffer(bmp.GetBitmapBits(True), np.uint8).reshape(h, w, 4)
+            if pixels[::16, ::16, :3].max() > 8:
+                return cv2.cvtColor(pixels, cv2.COLOR_BGRA2BGR)
+        return None
+
+    def grab_window(self) -> np.ndarray | None:
+        hwnd = self.hwnd
+        if self.mode == "printwindow" and not game_available(hwnd):
+            return None
         try:
-            self._last = np.ascontiguousarray(self._blit(x, y, w, h))
-            return self._last
+            _, _, w, h = win32gui.GetClientRect(hwnd)
+            if w <= 0 or h <= 0 or ctypes.windll.user32.IsHungAppWindow(ctypes.c_void_p(hwnd)):
+                return None
+            frame = self._print_window(hwnd, w, h)
+            if frame is not None and hwnd == self.hwnd:
+                self._capture_failed = False
+                return frame
+            if not self._capture_failed:
+                dev_log("capture: 后台截图失败或黑屏，请检查窗口模式、权限和后台渲染")
+        except Exception as exc:
+            if not self._capture_failed:
+                dev_log("capture: PrintWindow 失败", exc)
+            self._free()
+        self._capture_failed = True
+        return None
+
+    def grab(self) -> np.ndarray | None:
+        '整客户区 BGR(H×W×3)，失败时不可返回旧帧用于动作复核。'
+        if self.mode == "printwindow":
+            return self.grab_window()
+        try:
+            x, y, w, h = client_rect_on_screen(self.hwnd)
+            if w <= 0 or h <= 0:
+                return None
+            return np.ascontiguousarray(self._blit(x, y, w, h))
         except Exception as exc:
             dev_log("capture: BitBlt 失败,重建 DC", exc)
             self._free()
-            return self._last
+            return None
 
     def _grab_region_canvas_at(self, roi, geometry) -> tuple[np.ndarray | None, float, float]:
         '使用本轮固定客户区几何截取一个 ROI，并返回 blit/合成耗时。'
@@ -277,7 +313,7 @@ class GameCapture:
         compose_ms += 1000.0 * (time.perf_counter() - compose_started)
         return self._canvas, blit_ms, compose_ms
 
-    def _grab_region_patch_at(self, roi, geometry) -> tuple[RegionPatch | None, float, float]:
+    def _grab_region_patch_at(self, roi, geometry, source=None) -> tuple[RegionPatch | None, float, float]:
         '使用本轮固定客户区几何截取一个归一化 ROI 像素块。'
         x, y, w, h = geometry
         if w <= 0 or h <= 0:
@@ -292,7 +328,7 @@ class GameCapture:
 
         blit_started = time.perf_counter()
         try:
-            sub = self._blit(rx, ry, rw, rh)
+            sub = self._blit(rx, ry, rw, rh) if source is None else source[sy0:sy1, sx0:sx1]
         except Exception as exc:
             blit_ms = 1000.0 * (time.perf_counter() - blit_started)
             dev_log("capture: 区域 BitBlt 失败,重建 DC", exc)
@@ -314,6 +350,8 @@ class GameCapture:
 
     def grab_region_canvas(self, roi) -> np.ndarray | None:
         '只截客户区 roi=(x0,y0,x1,y1)(归一化)子区域,贴回一张 1920 宽归一化黑底画布的对应位置后返回。'
+        if self.mode == "printwindow":
+            return self.grab_regions_canvas([roi])
         started = time.perf_counter()
         geometry_started = time.perf_counter()
         geometry = client_rect_on_screen(self.hwnd)
@@ -330,6 +368,9 @@ class GameCapture:
 
     def grab_regions_canvas(self, rois) -> np.ndarray | None:
         '一次生成只包含给定 ROI 的干净归一化画布，供旧工具和诊断兼容。'
+        if self.mode == "printwindow":
+            compact = self.grab_regions_compact(rois)
+            return compact.materialize() if compact is not None else None
         rois = tuple(dict.fromkeys(tuple(r) for r in rois))
         if not rois:
             return None
@@ -373,17 +414,26 @@ class GameCapture:
             return None
         started = time.perf_counter()
         geometry_started = time.perf_counter()
-        geometry = client_rect_on_screen(self.hwnd)
-        geometry_ms = 1000.0 * (time.perf_counter() - geometry_started)
+        source = None
+        blit_ms = 0.0
+        if self.mode == "printwindow":
+            source = self.grab_window()
+            blit_ms = 1000.0 * (time.perf_counter() - geometry_started)
+            if source is None:
+                self._last_region_metrics = RegionCaptureMetrics(blit_ms=blit_ms, total_ms=blit_ms)
+                return None
+            geometry = (0, 0, source.shape[1], source.shape[0])
+        else:
+            geometry = client_rect_on_screen(self.hwnd)
+        geometry_ms = 1000.0 * (time.perf_counter() - geometry_started) - blit_ms
         _, _, w, h = geometry
         if w <= 0 or h <= 0:
             return None
 
         patches = []
-        blit_ms = 0.0
         compose_ms = 0.0
         for roi in rois:
-            patch, roi_blit_ms, roi_compose_ms = self._grab_region_patch_at(roi, geometry)
+            patch, roi_blit_ms, roi_compose_ms = self._grab_region_patch_at(roi, geometry, source)
             blit_ms += roi_blit_ms
             compose_ms += roi_compose_ms
             if patch is None:
@@ -422,6 +472,5 @@ class GameCapture:
 
     def stop(self) -> None:
         self._free()
-        self._last = None
         self._canvas = None
         self._last_region_metrics = RegionCaptureMetrics()

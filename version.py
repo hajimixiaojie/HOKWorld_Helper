@@ -1,18 +1,18 @@
 '单一版本与应用元信息来源。'
 from __future__ import annotations
 
-__version__ = "0.4.2"
+__version__ = "0.5.0"
 
 
 APP_NAME = "HOKWorld"
 APP_DISPLAY = "HOKWorld · 王者荣耀世界"
 USER_DATA_NAME = "HOKWorldScript"
 INSTALLER_BASENAME = "HOKWorldScript"
-PUBLISHER = "Peiyu Yuan"
+PUBLISHER = "hajimixiaojie"
 
 
-GITHUB_OWNER = "yueanipy"
-GITHUB_REPO = "HOKWorld"
+GITHUB_OWNER = "hajimixiaojie"
+GITHUB_REPO = "HOKWorld_Helper"
 
 
 def version_tuple(v: str = __version__) -> tuple:

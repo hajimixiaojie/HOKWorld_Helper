@@ -8,6 +8,7 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 from qfluentwidgets import SingleDirectionScrollArea
 
+from config import background_enabled
 from winenv import (
     activate_game_window, allow_foreground_activation, can_auto_activate_game,
     find_game_hwnd, is_foreground, last_input_tick,
@@ -90,6 +91,12 @@ def _handoff_game_foreground_once(input_tick: int | None, log=None,
 def _minimize_for_task(owner, log=None, *, handoff: bool = True,
                        exclude_hwnd: int = 0, after=None) -> int | None:
     '任务开始统一最小化主窗口，并可在同一 GUI tick 内一次性交接游戏前台。'
+    if background_enabled():
+        if callable(log):
+            log("后台控制已启用，保持游戏窗口非最小化；不兼容时请停用此选项")
+        if callable(after):
+            QTimer.singleShot(0, after)
+        return None
     main_window = owner.window()
     if main_window is None:
         if callable(after):

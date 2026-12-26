@@ -14,6 +14,8 @@ from pathlib import Path
 import win32api
 import win32con
 
+import window_input
+
 
 _ULONG_PTR = (
     ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8
@@ -160,6 +162,10 @@ def input_allowed() -> bool:
 
 
 def release_known_keys(log=dev_log) -> None:
+    from config import background_enabled
+    if background_enabled():
+        window_input.release_all(log)
+        return
 
     keys = (
         0x09, 0x1B, 0x20, 0x10, 0x11, 0x12,
@@ -219,27 +225,30 @@ def _allow(stop_check, foreground_check, log) -> bool:
         return False
 
 
-def safe_press_key(vk: int, stop_check=None, foreground_check=None, log=dev_log, hold_s: float = 0.05) -> bool:
-    if not _allow(stop_check, foreground_check, log):
-        return False
-    try:
-        with _INPUT_ACTION_LOCK:
-            if not _allow(stop_check, foreground_check, log):
-                return False
-            win32api.keybd_event(vk, 0, 0, 0)
-            try:
-                time.sleep(max(0.0, hold_s))
-            finally:
-                win32api.keybd_event(vk, 0, win32con.KEYEVENTF_KEYUP, 0)
-            return True
-    except Exception as exc:
-        dev_log(f"safe_press_key failed vk={vk}", exc)
-        try:
-            log(f"[保护] 按键失败,已急停: {exc}")
-        except Exception:
-            pass
-        release_known_keys()
-        raise
+def _press_input(hwnd, key, position=None, *, foreground_only=False, sync_mouse=False):
+    '按下时绑定释放路径，定时抬键不重新获取窗口或切换输入方式。'
+    from config import background_enabled
+    from winenv import game_focused
+    if foreground_only:
+        if not game_focused(hwnd, position):
+            return None
+    elif background_enabled():
+        return window_input.press(hwnd, key, position, sync_mouse=sync_mouse)
+    if position is not None:
+        win32api.SetCursorPos(position)
+        if foreground_only and not game_focused(hwnd, position):
+            return None
+    SafeKeyScheduler._emit(key, key_up=False)
+    return lambda final_point=None: SafeKeyScheduler._emit(key, key_up=True)
+
+
+def safe_press_key(vk: int, stop_check=None, foreground_check=None, log=dev_log,
+                   hold_s: float = 0.05, *, hwnd=0, foreground_only=False) -> bool:
+    with safe_hold_key(vk, stop_check, foreground_check, log, hwnd=hwnd,
+                       foreground_only=foreground_only) as held:
+        if held:
+            time.sleep(max(0.0, hold_s))
+        return held
 
 
 def safe_press_scan_code(
@@ -248,34 +257,12 @@ def safe_press_scan_code(
     foreground_check=None,
     log=dev_log,
     hold_s: float = 0.05,
+    *, hwnd=0,
 ) -> bool:
-    '使用硬件扫描码发送按键，供游戏不接受通用虚拟键时使用。'
-    if not _allow(stop_check, foreground_check, log):
-        return False
-    scan_flag = getattr(win32con, "KEYEVENTF_SCANCODE", 0x0008)
-    try:
-        with _INPUT_ACTION_LOCK:
-            if not _allow(stop_check, foreground_check, log):
-                return False
-            win32api.keybd_event(0, scan_code, scan_flag, 0)
-            try:
-                time.sleep(max(0.0, hold_s))
-            finally:
-                win32api.keybd_event(
-                    0,
-                    scan_code,
-                    scan_flag | win32con.KEYEVENTF_KEYUP,
-                    0,
-                )
-            return True
-    except Exception as exc:
-        dev_log(f"safe_press_scan_code failed scan={scan_code}", exc)
-        try:
-            log(f"[保护] 扫描码按键失败,已急停: {exc}")
-        except Exception:
-            pass
-        release_known_keys()
-        raise
+    with safe_hold_key(scan_code, stop_check, foreground_check, log, hwnd=hwnd, scan=True) as held:
+        if held:
+            time.sleep(max(0.0, hold_s))
+        return held
 
 
 class SafeKeyScheduler:
@@ -286,7 +273,10 @@ class SafeKeyScheduler:
         stop_check=None,
         foreground_check=None,
         log=dev_log,
+        *, hwnd_provider=None,
     ) -> None:
+        self._hwnd_provider = hwnd_provider
+        self._releases = {}
         self._stop_check = stop_check
         self._foreground_check = foreground_check
         self._log = log
@@ -353,12 +343,11 @@ class SafeKeyScheduler:
                             self._log,
                         ):
                             return False
-                        if cursor_position is not None:
-                            win32api.SetCursorPos((
-                                int(cursor_position[0]),
-                                int(cursor_position[1]),
-                            ))
-                        self._emit(key, key_up=False)
+                        hwnd = self._hwnd_provider() if self._hwnd_provider else 0
+                        release = _press_input(hwnd, key, cursor_position)
+                        if release is None:
+                            return False
+                        self._releases[key] = release
                 self._held[key] = self._held.get(key, 0) + 1
                 self._sequence += 1
                 heapq.heappush(
@@ -412,7 +401,7 @@ class SafeKeyScheduler:
                 self._held.pop(key, None)
                 try:
                     with _INPUT_ACTION_LOCK:
-                        self._emit(key, key_up=True)
+                        self._releases.pop(key)()
                 except Exception as exc:
                     dev_log(f"SafeKeyScheduler release failed key={key}", exc)
 
@@ -425,7 +414,7 @@ class SafeKeyScheduler:
             for key in held:
                 try:
                     with _INPUT_ACTION_LOCK:
-                        self._emit(key, key_up=True)
+                        self._releases.pop(key)()
                 except Exception as exc:
                     dev_log(f"SafeKeyScheduler release_all failed key={key}", exc)
 
@@ -470,19 +459,14 @@ class SafeKeyScheduler:
 
 def safe_mouse_button(button: str, stop_check=None, foreground_check=None,
                       log=dev_log, hold_s: float = 0.04,
-                      hwnd: int = 0, point=None) -> bool:
+                      hwnd: int = 0, point=None, *, foreground_only=False, sync_mouse=False) -> bool:
     '安全点击鼠标键；提供窗口和归一化坐标时先移动到对应位置。'
     if not _allow(stop_check, foreground_check, log):
         return False
-    flags = {
-        "left": (win32con.MOUSEEVENTF_LEFTDOWN, win32con.MOUSEEVENTF_LEFTUP),
-        "right": (win32con.MOUSEEVENTF_RIGHTDOWN, win32con.MOUSEEVENTF_RIGHTUP),
-        "middle": (win32con.MOUSEEVENTF_MIDDLEDOWN, win32con.MOUSEEVENTF_MIDDLEUP),
-    }
-    if button not in flags:
+    codes = {"left": 1, "right": 2, "middle": 3}
+    if button not in codes:
         raise ValueError(f"不支持的鼠标键: {button}")
-    down_flag, up_flag = flags[button]
-    pressed = False
+    release = None
     try:
         cursor_position = None
         if hwnd and point is not None:
@@ -498,10 +482,10 @@ def safe_mouse_button(button: str, stop_check=None, foreground_check=None,
         with _INPUT_ACTION_LOCK:
             if not _allow(stop_check, foreground_check, log):
                 return False
-            if cursor_position is not None:
-                win32api.SetCursorPos(cursor_position)
-            win32api.mouse_event(down_flag, 0, 0, 0, 0)
-            pressed = True
+            release = _press_input(hwnd, ("mouse", codes[button]), cursor_position,
+                                   foreground_only=foreground_only, sync_mouse=sync_mouse)
+            if release is None:
+                return False
         completed = True
         deadline = time.monotonic() + max(0.0, min(5.0, float(hold_s)))
         while True:
@@ -522,29 +506,32 @@ def safe_mouse_button(button: str, stop_check=None, foreground_check=None,
         release_known_keys()
         raise
     finally:
-        if pressed:
+        if release is not None:
             try:
                 with _INPUT_ACTION_LOCK:
-                    win32api.mouse_event(up_flag, 0, 0, 0, 0)
+                    release()
             except Exception as exc:
                 dev_log(f"safe_mouse_button release failed button={button}", exc)
 
 
 @contextmanager
-def safe_hold_key(vk: int, stop_check=None, foreground_check=None, log=dev_log):
+def safe_hold_key(vk: int, stop_check=None, foreground_check=None, log=dev_log, *,
+                  hwnd=0, scan=False, foreground_only=False):
     '受保护地持续按住一个键；调用方可在上下文内截图闭环，退出时无条件抬键。'
     if not _allow(stop_check, foreground_check, log):
         yield False
         return
-    pressed = False
     try:
         with _INPUT_ACTION_LOCK:
             if not _allow(stop_check, foreground_check, log):
                 yield False
                 return
-            win32api.keybd_event(vk, 0, 0, 0)
-            pressed = True
-            yield True
+            release = _press_input(hwnd, ("scan" if scan else "vk", vk), foreground_only=foreground_only)
+            try:
+                yield release is not None
+            finally:
+                if release is not None:
+                    release()
     except Exception as exc:
         dev_log(f"safe_hold_key failed vk={vk}", exc)
         try:
@@ -553,12 +540,6 @@ def safe_hold_key(vk: int, stop_check=None, foreground_check=None, log=dev_log):
             pass
         release_known_keys()
         raise
-    finally:
-        if pressed:
-            try:
-                win32api.keybd_event(vk, 0, win32con.KEYEVENTF_KEYUP, 0)
-            except Exception as exc:
-                dev_log(f"safe_hold_key release failed vk={vk}", exc)
 
 
 def safe_scroll_norm(hwnd, pt, notches: int, stop_check=None, foreground_check=None,
@@ -576,6 +557,9 @@ def safe_scroll_norm(hwnd, pt, notches: int, stop_check=None, foreground_check=N
         with _INPUT_ACTION_LOCK:
             if not _allow(stop_check, foreground_check, log):
                 return False
+            from config import background_enabled
+            if background_enabled():
+                return window_input.scroll(hwnd, notches, (sx, sy))
             win32api.SetCursorPos((sx, sy))
             win32api.mouse_event(win32con.MOUSEEVENTF_WHEEL, 0, 0, int(notches) * 120, 0)
             return True
@@ -591,7 +575,7 @@ def safe_scroll_norm(hwnd, pt, notches: int, stop_check=None, foreground_check=N
 
 def safe_scroll(
         notches: int, stop_check=None, foreground_check=None,
-        log=dev_log) -> bool:
+        log=dev_log, *, hwnd=0) -> bool:
     '在当前 HUD 光标位置发送滚轮，不改变镜头或隐藏光标位置。'
     if notches == 0 or not _allow(stop_check, foreground_check, log):
         return False
@@ -599,6 +583,9 @@ def safe_scroll(
         with _INPUT_ACTION_LOCK:
             if not _allow(stop_check, foreground_check, log):
                 return False
+            from config import background_enabled
+            if background_enabled():
+                return window_input.scroll(hwnd, notches)
             win32api.mouse_event(
                 win32con.MOUSEEVENTF_WHEEL,
                 0, 0, int(notches) * 120, 0,
@@ -616,7 +603,7 @@ def safe_scroll(
 
 def safe_move_mouse_relative(
         dx: int, dy: int, *, duration_s: float = 0.0,
-        stop_check=None, foreground_check=None, log=dev_log) -> bool:
+        stop_check=None, foreground_check=None, log=dev_log, hwnd=0) -> bool:
     '受保护地发送相对鼠标移动，并在分步期间持续检查停止和前台。'
     if not _allow(stop_check, foreground_check, log):
         return False
@@ -627,6 +614,8 @@ def safe_move_mouse_relative(
     moved_y = 0
     try:
         with _INPUT_ACTION_LOCK:
+            from config import background_enabled
+            background = background_enabled()
             for index in range(1, steps + 1):
                 if not _allow(stop_check, foreground_check, log):
                     return False
@@ -634,7 +623,10 @@ def safe_move_mouse_relative(
                 target_y = int(round(total_y * index / steps))
                 step_x = target_x - moved_x
                 step_y = target_y - moved_y
-                if step_x or step_y:
+                if background:
+                    if not window_input.move_relative(hwnd, step_x, step_y):
+                        return False
+                elif step_x or step_y:
                     _send_input_mouse_move(step_x, step_y)
                 moved_x, moved_y = target_x, target_y
                 if duration > 0.0 and index < steps:
@@ -666,42 +658,17 @@ def _send_input_mouse_move(dx: int, dy: int) -> None:
         raise ctypes.WinError(ctypes.get_last_error())
 
 
-def safe_click_norm(hwnd, pt, stop_check=None, foreground_check=None, log=dev_log, down_s: float = 0.02) -> bool:
-    if not _allow(stop_check, foreground_check, log):
+def safe_click_norm(hwnd, pt, stop_check=None, foreground_check=None, log=dev_log,
+                    down_s: float = 0.02, *, foreground_only=False, sync_mouse=False) -> bool:
+    if not hwnd or pt is None:
         return False
-    try:
-        from winenv import client_rect_on_screen
-
-        x, y, w, h = client_rect_on_screen(hwnd)
-        if w <= 0 or h <= 0:
-            return False
-        sx, sy = int(x + pt[0] * w), int(y + pt[1] * h)
-        if not _allow(stop_check, foreground_check, log):
-            return False
-        with _INPUT_ACTION_LOCK:
-            if not _allow(stop_check, foreground_check, log):
-                return False
-            win32api.SetCursorPos((sx, sy))
-            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-            try:
-                time.sleep(max(0.0, down_s))
-            finally:
-
-                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-            return True
-    except Exception as exc:
-        dev_log(f"safe_click_norm failed pt={pt}", exc)
-        try:
-            log(f"[保护] 点击失败,已急停: {exc}")
-        except Exception:
-            pass
-        release_known_keys()
-        raise
+    return safe_mouse_button("left", stop_check, foreground_check, log, down_s, hwnd, pt,
+                             foreground_only=foreground_only, sync_mouse=sync_mouse)
 
 
 def safe_drag_norm(hwnd, start, end, stop_check=None, foreground_check=None,
                    log=dev_log, duration_s: float = 0.5, steps: int = 16) -> bool:
-    '前台受保护的归一化左键拖动;任何异常/中止都保证释放左键。'
+    '受保护的归一化左键拖动；异常或中止时释放左键。'
     if not _allow(stop_check, foreground_check, log):
         return False
     try:
@@ -712,13 +679,15 @@ def safe_drag_norm(hwnd, start, end, stop_check=None, foreground_check=None,
             return False
         sx, sy = int(x + start[0] * w), int(y + start[1] * h)
         ex, ey = int(x + end[0] * w), int(y + end[1] * h)
-        pressed = False
+        from config import background_enabled
+        background = background_enabled()
+        px, py = sx, sy
         with _INPUT_ACTION_LOCK:
             if not _allow(stop_check, foreground_check, log):
                 return False
-            win32api.SetCursorPos((sx, sy))
-            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-            pressed = True
+            release = _press_input(hwnd, ("mouse", 1), (sx, sy))
+            if release is None:
+                return False
         try:
             count = max(1, int(steps))
             delay = max(0.0, min(10.0, float(duration_s))) / count
@@ -730,7 +699,11 @@ def safe_drag_norm(hwnd, start, end, stop_check=None, foreground_check=None,
                 with _INPUT_ACTION_LOCK:
                     if not _allow(stop_check, foreground_check, log):
                         return False
-                    win32api.SetCursorPos((px, py))
+                    if background:
+                        if not window_input.move(hwnd, (px, py), win32con.MK_LBUTTON):
+                            return False
+                    else:
+                        win32api.SetCursorPos((px, py))
                 deadline = time.monotonic() + delay
                 while time.monotonic() < deadline:
                     if not _allow(stop_check, foreground_check, log):
@@ -738,10 +711,8 @@ def safe_drag_norm(hwnd, start, end, stop_check=None, foreground_check=None,
                     time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
             return True
         finally:
-            if pressed:
-                with _INPUT_ACTION_LOCK:
-                    win32api.mouse_event(
-                        win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+            with _INPUT_ACTION_LOCK:
+                release((px, py))
     except Exception as exc:
         dev_log(f"safe_drag_norm failed start={start} end={end}", exc)
         try:

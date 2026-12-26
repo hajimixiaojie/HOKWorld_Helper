@@ -14,8 +14,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 from capture import GameCapture  # noqa: E402
-from winenv import find_game_hwnd, is_foreground  # noqa: E402
-from fishing.matcher import CLICK_POINT, FishingRecognizer  # noqa: E402
+from config import background_enabled  # noqa: E402
+from winenv import find_game_hwnd, game_available, game_focused  # noqa: E402
+from fishing.matcher import CLICK_POINT, ROD_BUTTON_POINT, FishingRecognizer  # noqa: E402
+from fishing.template_bank import normalize  # noqa: E402
 from paths import is_dev, sessions_dir  # noqa: E402
 from runtime_guard import (  # noqa: E402
     dev_log,
@@ -38,6 +40,8 @@ class FishingBot:
     MAX_CAST_CAMERA_ADJUSTMENTS = 10
     INITIAL_CAST_CAMERA_STEP_PX = 95
     MIN_CAST_CAMERA_STEP_PX = 30
+    HOOK_RETRY_WINDOW_S = 0.36
+    BACKGROUND_CAST_RETRY_HOLD_S = 0.22
 
     def __init__(self, log=print, on_count=lambda n: None, debug=True) -> None:
         self.rec = FishingRecognizer()
@@ -52,6 +56,10 @@ class FishingBot:
         self._cast_camera_step = self.INITIAL_CAST_CAMERA_STEP_PX
         self._last_cast_error: str | None = None
         self._hwnd = None
+        self._require_focus = False
+        self._sync_rod = False
+        self._rod_input = ""
+        self._no_frame_since = None
         self._pause_cond = threading.Condition()
         self._paused = False
         self._paused_total = 0.0
@@ -79,6 +87,7 @@ class FishingBot:
                 self._pause_started = None
                 self._paused = False
             self._pause_cond.notify_all()
+        dev_log("[钓鱼] 手动暂停" if on else "[钓鱼] 手动恢复")
         if on:
             self._release_all()
 
@@ -117,8 +126,13 @@ class FishingBot:
         except Exception as exc:
             dev_log("钓鱼调试帧保存失败", exc)
 
-    def _press_f(self) -> None:
-        safe_press_key(0x46, self._stopped, self._foreground, self.log, 0.05)
+    def _send_key(self, vk: int, hold_s: float) -> bool:
+        native = not background_enabled() or game_focused(self._hwnd)
+        return safe_press_key(vk, self._stopped, self._foreground, self.log, hold_s,
+                              hwnd=self._hwnd, foreground_only=native)
+
+    def _press_f(self) -> bool:
+        return self._send_key(0x46, 0.05)
 
     def _dbg_qte(self, frame, tag: str) -> None:
         'QTE 审计抓帧(限频 ~4/s):记录每刻画面 + 机器人判定,供事后核对。'
@@ -135,20 +149,16 @@ class FishingBot:
     TAP_GAP = (0.006, 0.022)
 
 
-    DISC_PRESS_DELAY = (0.30, 0.95)
-
-    def _press_key(self, k: str) -> None:
+    def _press_key(self, k: str) -> bool:
         vk = self._VK.get(k.upper())
-        if not vk:
-            return
-        safe_press_key(vk, self._stopped, self._foreground, self.log, 0.02)
+        return bool(vk and self._send_key(vk, 0.02))
 
     def _tap(self, k: str) -> None:
         '大鱼 QTE 用的快速点按(按下→极短保持→抬起→很小间隔)。'
         vk = self._VK.get(k.upper())
         if not vk:
             return
-        safe_press_key(vk, self._stopped, self._foreground, self.log, self.TAP_DOWN_S)
+        self._send_key(vk, self.TAP_DOWN_S)
         self._sleep(random.uniform(*self.TAP_GAP))
 
     def _release_all(self) -> None:
@@ -160,18 +170,14 @@ class FishingBot:
             return bool(self.stop_flag or self._paused)
 
     def _foreground(self) -> bool:
-        return bool(self._hwnd and is_foreground(self._hwnd))
+        if self._require_focus:
+            return game_focused(self._hwnd)
+        return bool(self._hwnd and game_available(self._hwnd))
 
-
-
-
-
-    HOOK_FAIL_S = 0.5
-    HOOK_FIXED_S = 0.14
-
-    def _delay_hook(self) -> None:
-        budget = self.HOOK_FAIL_S * 2 / 3 - self.HOOK_FIXED_S
-        self._sleep(random.uniform(0.0, max(0.0, min(0.10, budget))))
+    def _require_foreground(self, reason: str) -> None:
+        self._require_focus = True
+        self._sync_rod = False
+        dev_log(f"[钓鱼] {reason}，本轮仅前台继续 caught={self.caught}")
 
     def _delay_action(self) -> None:
         self._sleep(random.uniform(0.10, 0.45))
@@ -183,11 +189,41 @@ class FishingBot:
     def _grab(self, sct, hwnd):
         if not self._wait_if_paused():
             return None
-        return sct.grab()
+        start = time.monotonic()
+        frame = sct.grab()
+        elapsed = time.monotonic() - start
+        if frame is None:
+            if self._no_frame_since is None:
+                self._no_frame_since = start
+                dev_log(f"[钓鱼] 暂未获取到画面 hwnd={hwnd}")
+        elif self._no_frame_since is not None:
+            dev_log(f"[钓鱼] 画面恢复，间隔={time.monotonic() - self._no_frame_since:.2f}s")
+            self._no_frame_since = None
+        if elapsed >= 0.5:
+            dev_log(f"[钓鱼] 截图耗时={elapsed:.2f}s 有帧={frame is not None}")
+        return frame
 
-    def _click(self, hwnd, pt=None) -> None:
-        pt = pt if pt is not None else self.cast_pt
-        safe_click_norm(hwnd, pt, self._stopped, self._foreground, self.log, 0.04)
+    def _click(self, hwnd, pt=None, *, retry=False, casting=False) -> bool:
+        native = not background_enabled() or game_focused(hwnd)
+        if self._require_focus and not native:
+            return False
+        rod = pt is None
+        sync = rod and not native and (not self._sync_rod if retry else self._sync_rod)
+        if rod:
+            # 右下角可能只是左键提示；同步重试使用已验证的前台落点，但仍只发窗口消息。
+            pt = self.cast_pt if native or sync else ROD_BUTTON_POINT
+            self._rod_input = "前台" if native else ("后台同步" if sync else "后台异步")
+        hold = 0.04 if native else 0.07
+        if casting and sync:
+            hold = self.BACKGROUND_CAST_RETRY_HOLD_S
+        start = time.monotonic()
+        sent = safe_click_norm(hwnd, pt, self._stopped, self._foreground, self.log,
+                               hold, foreground_only=native, sync_mouse=sync)
+        if rod and not native:
+            target = "落点" if sync else "按钮"
+            dev_log(f"[钓鱼] {self._rod_input} 目标={target}({pt[0]:.4f},{pt[1]:.4f}) "
+                    f"按压={hold*1000:.0f}ms 点击耗时={(time.monotonic()-start)*1000:.0f}ms sent={sent}")
+        return sent
 
     def _adjust_cast_camera(self, error: str, attempt: int) -> bool:
         '按落杆提示上下修正镜头，等待画面稳定后再允许重抛。'
@@ -203,7 +239,7 @@ class FishingBot:
 
         dy = -self._cast_camera_step if error == "too_close" else self._cast_camera_step
         if not safe_move_mouse_relative(
-                0, dy, duration_s=0.14,
+                0, dy, duration_s=0.14, hwnd=self._hwnd,
                 stop_check=self._stopped,
                 foreground_check=self._foreground,
                 log=self.log):
@@ -217,7 +253,7 @@ class FishingBot:
         return True
 
     def _esc(self) -> None:
-        safe_press_key(0x1B, self._stopped, self._foreground, self.log, 0.05)
+        self._send_key(0x1B, 0.05)
 
     @staticmethod
     def _water_center(frame) -> list:
@@ -238,27 +274,30 @@ class FishingBot:
         return [0.50, 0.45]
 
     def _foreground_ok(self, hwnd) -> bool:
-        '等待游戏回到前台(切走时自动暂停动作)。'
+        '按当前模式等待窗口可用，等待期间不消耗超时预算。'
         if not self._wait_if_paused():
             return False
-        warned = False
-        while not is_foreground(hwnd):
-            if self.stop_flag:
+        suspended_at = None
+        while not self._foreground():
+            if self.stop_flag or find_game_hwnd() != hwnd:
                 return False
-            if not warned:
-                self.log("游戏不在前台,暂停动作…")
-                warned = True
+            if suspended_at is None:
+                suspended_at = self._clock()
+                dev_log(f"[钓鱼] 等待窗口恢复 仅前台={self._require_focus}")
+                if self._require_focus:
+                    self.log(f"后台抛竿无响应，已钓 {self.caught} 条。请切回游戏，本轮仅在前台继续")
+                else:
+                    self.log("请恢复游戏窗口，暂停动作…" if background_enabled() else "游戏不在前台,暂停动作…")
             if not self._sleep(0.3):
                 return False
+        if suspended_at is not None:
+            with self._pause_cond:
+                suspended_s = self._clock() - suspended_at
+                self._paused_total += suspended_s
+            dev_log(f"[钓鱼] 窗口恢复，等待={suspended_s:.2f}s")
+            if self._require_focus:
+                self.log(f"游戏已回到前台，重新识别钓鱼状态，已钓 {self.caught} 条")
         return True
-
-    def _classify(self, sct, hwnd):
-        f = self._grab(sct, hwnd)
-        if f is None:
-            return "NO_FRAME", None, {}
-        st, sc = self.rec.classify(f)
-        return st, f, sc
-
 
     def _save_debug(self, frame, tag, scores=None) -> None:
         if getattr(sys, "frozen", False):
@@ -269,109 +308,9 @@ class FishingBot:
         cv2.imwrite(str(p), frame)
         self.log(f"调试帧已存: sessions/_debug/{p.name}" + (f"  scores={scores}" if scores else ""))
 
-    def _ensure_ready(self, sct, hwnd, timeout=20.0) -> bool:
-        start = self._clock()
-        last_log = 0.0
-        last = None
-        while self._clock() - start < timeout:
-            if self.stop_flag or not self._foreground_ok(hwnd):
-                return False
-            st, f, sc = self._classify(sct, hwnd)
-            last = (f, sc)
-            if self._clock() - last_log > 2.0:
-                self.log(f"等待预备态… 识别={st} ready={sc.get('ready')} "
-                         f"wait={sc.get('wait')} banner={sc.get('banner')} 黑={sc.get('black_mean')}")
-                last_log = self._clock()
-            if st == "FISHING_READY":
-                return True
-            if f is not None and self.rec.is_record_screen(f):
-                self._press_f()
-                self._sleep(0.5)
-            self._sleep(0.2)
-        if last and last[0] is not None:
-            self._save_debug(last[0], "ready_fail", last[1])
-        return False
-
     @staticmethod
     def _is_black(frame) -> bool:
         return float(cv2.cvtColor(cv2.resize(frame, (96, 54)), cv2.COLOR_BGR2GRAY).mean()) < 12.0
-
-    def _confirm_cast(self, sct, hwnd, timeout=5.0) -> bool:
-        '抛竿后确认进入"等待咬钩"(取消按钮,winner-take-all 区分预备/等待)。'
-        start = self._clock()
-        while self._clock() - start < timeout:
-            if self.stop_flag or not is_foreground(hwnd):
-                return False
-            st, _, _ = self._classify(sct, hwnd)
-            if st == "WAITING_FOR_BITE":
-                return True
-            self._sleep(0.15)
-        return False
-
-    def _wait_hook(self, sct, hwnd, timeout=30.0) -> str:
-        '快速等待上钩(单/小尺度横幅检测,低延迟)。'
-        start = self._clock()
-        while self._clock() - start < timeout:
-            if self.stop_flag or not self._foreground_ok(hwnd):
-                return "stop"
-            f = self._grab(sct, hwnd)
-            if f is None:
-                continue
-            if self.rec.is_hook(f):
-                self._dbg(f, "hookfire")
-                return "hook"
-            if self._is_black(f):
-                return "settle"
-            self._sleep(0.03)
-        return "timeout"
-
-    def _resolve_outcome(self, sct, hwnd, timeout=16.0) -> str:
-        '拉杆后判结果。'
-        start = self._clock()
-        success = False
-        n = 0
-        while self._clock() - start < timeout:
-            if self.stop_flag:
-                return "stop"
-            if not is_foreground(hwnd):
-                self._sleep(0.2)
-                continue
-            f = self._grab(sct, hwnd)
-            if f is None:
-                continue
-            if n % 3 == 0:
-                self._dbg(f, "outcome")
-            n += 1
-            if not success and self.rec.is_success(f):
-                success = True
-                self.log("✓ 检测到渔获奖励")
-
-            if self.rec.is_record_screen(f):
-                self.log("个人新纪录 → 按 F 放入背包")
-                self._press_f()
-                self._sleep(0.5)
-                continue
-            st, _, _ = self._classify(sct, hwnd)
-            if st in ("FISHING_READY", "WAITING_FOR_BITE"):
-                return "success" if success else "escape"
-            self._sleep(0.12)
-        return "success" if success else "escape"
-
-    def _back_to_ready(self, sct, hwnd, timeout=8.0) -> None:
-        '确保回到预备态。'
-        start = self._clock()
-        while self._clock() - start < timeout:
-            if self.stop_flag:
-                return
-            f = self._grab(sct, hwnd)
-            if f is not None and self.rec.is_record_screen(f):
-                self._press_f()
-                self._sleep(0.5)
-                continue
-            st, _, _ = self._classify(sct, hwnd)
-            if st in ("FISHING_READY", "WAITING_FOR_BITE"):
-                return
-            self._sleep(0.3)
 
     def _wait_bait_panel(self, sct, hwnd, timeout: float = 3.0):
         '等待鱼饵面板出现，成功时返回面板状态。'
@@ -487,312 +426,401 @@ class FishingBot:
             self._dbgdir.mkdir(parents=True, exist_ok=True)
             self.log(f"调试抓帧 → sessions/_debug/{self._dbgdir.name}")
         self.log(f"开始钓鱼,目标 {count} 条")
+        if background_enabled():
+            self.log("钓鱼：游戏在前台时使用真实键鼠，切走后只投递窗口消息，请勿最小化")
         startup_delay_s = max(0.0, float(startup_delay_s))
-        self.log(f"{startup_delay_s:g} 秒后开始 — 请切到游戏并站在钓鱼点(已持竿、可抛竿的预备态)")
+        self.log(f"{startup_delay_s:g} 秒后开始 — 请站在钓鱼点，持竿待抛或等待咬钩")
         if not self._sleep(startup_delay_s):
             self.log("已取消")
             return
 
-        pulled = False
-        pull_t = 0.0
-        current_ad = None
-        last_rapid = 0.0
-        disc_key = None
-        disc_press_at = 0.0
-        disc_pressed = False
-        last_disc_press = 0.0
-        end_streak = 0
-        qframe = 0
-        last_cast = 0.0
-        last_progress = self._clock()
         IDLE_STOP_S = 60.0
-
-        t_start = self._clock()
-        cast_count = 0
-        cast_pending = False
-        cast_t = 0.0
-        consec_cast_fail = 0
         CAST_CONFIRM_S = 4.0
         MAX_CAST_FAIL = 5
-        self.cast_pt = list(CLICK_POINT)
-        self._cast_camera_step = self.INITIAL_CAST_CAMERA_STEP_PX
-        self._last_cast_error = None
-        cast_adjust = 0
-        err_checked = False
-        next_cast_error_check = 0.0
-        wait_streak = 0
-        adjusted_retry = False
-        bait_switches = 0
         MAX_BAIT_SWITCHES = 4
         MAX_ADJUST = self.MAX_CAST_CAMERA_ADJUSTMENTS
         ERR_CHECK_S = 0.8
+        FIGHT_TIMEOUT_S = 15.0
+        DISC_GRACE_S = 0.30
+        RECORD_EPISODE_MAX_PRESSES = 1
+        RECORD_TOTAL_MAX_PRESSES = max(6, count * 3)
+
+        t_start = self._clock()
+        phase = "READY"
+        cast_count = 0
+        last_cast = None
+        cast_at = 0.0
+        consec_cast_fail = 0
+        self._require_focus = False
+        self._sync_rod = False
+        cast_sample = None
+        cast_frames = changed_frames = ready_frames = 0
+        cast_ocr_s = 0.0
+        hook_retry_until = None
+        cast_adjust = 0
+        bait_switches = 0
+        next_cast_error_check = 0.0
+        wait_streak = 0
+        adjusted_retry = False
+        last_progress = self._clock()
+        stop_reason = ""
+        pulled = False
+        counted = False
+        end_streak = 0
+        settle_streak = 0
+        disc_key = None
+        disc_last_seen = 0.0
+        rapid_key = None
+        record_episode = False
+        record_episode_presses = 0
+        record_total_presses = 0
+
+        self.cast_pt = list(CLICK_POINT)
+        self._cast_camera_step = self.INITIAL_CAST_CAMERA_STEP_PX
+        self._last_cast_error = None
         with GameCapture(hwnd) as sct:
           try:
             while self.caught < count and not self.stop_flag:
                 if not self._foreground_ok(hwnd):
                     break
-                f = self._grab(sct, hwnd)
-                if f is None:
-                    self._sleep(0.03)
+                frame = self._grab(sct, hwnd)
+                now = self._clock()
+                # 同一画面反复命中不是进展；无帧、黑屏和结算也必须受超时保护。
+                if now - last_progress > IDLE_STOP_S:
+                    if frame is not None:
+                        self._save_debug(frame, "stuck", self.rec.scores(frame))
+                    reason = "未获取到游戏画面" if frame is None else "长时间无可识别钓鱼状态变化"
+                    stop_reason = f"{reason}（阶段 {phase}）"
+                    break
+                if frame is None:
+                    hook_retry_until = None
+                    self._sleep(0.1)
                     continue
+                frame = normalize(frame)
+                state, scores = self.rec.classify(frame)
 
-
-                if not pulled and self.rec.is_hook(f):
-                    self._dbg(f, "hookfire")
-                    self._delay_hook()
-                    self._click(hwnd)
-                    self.log("上钩 → 拉杆")
-                    pulled = True
-                    pull_t = self._clock()
-                    current_ad = None
-                    end_streak = 0
-                    last_progress = self._clock()
-                    self._sleep(0.25)
-                    continue
-
-
-
-
-
-
-
-
-
-                if pulled:
-                    qframe += 1
-                    bs, _ = self.rec.button_state(f)
-
-                    if bs in ("ready", "wait"):
-                        current_ad = None
-                        disc_key = None
-                        end_streak += 1
-                        if end_streak >= 2:
-                            if self.rec.is_success(f):
-                                self.caught += 1
-                                self.on_count(self.caught)
-                                self.log(f"✓ 钓到! 已钓 {self.caught}/{count}")
-                            else:
-                                self.log("✗ 脱钩/结束,重抛")
-                            pulled = False
-                            end_streak = 0
-                            last_progress = self._clock()
-                        self._sleep(0.03)
+                # 只检查拉杆后的第一帧。必须仍看见“拉杆”按钮，单独横幅不足以补点。
+                if hook_retry_until is not None:
+                    deadline, hook_retry_until = hook_retry_until, None
+                    if (phase == "FIGHTING" and state == "HOOK_PROMPT"
+                            and scores["button"] == "hook" and time.monotonic() < deadline):
+                        sent = self._click(hwnd, retry=True)
+                        dev_log(f"[钓鱼] 拉杆按钮仍在，补点一次 input={self._rod_input} sent={sent}")
+                        self._sleep(0.05)
                         continue
-                    end_streak = 0
 
-
-                    if qframe % 6 == 0 and self.rec.is_record_screen(f):
-                        current_ad = None
-                        disc_key = None
-                        self._dbg(f, "record_caught")
+                # 有明确的钓鱼按钮时跳过高开销的结算模板匹配，优先处理短促的咬钩提示。
+                if state == "UNKNOWN" and self.rec.is_record_screen(frame):
+                    if not record_episode:
+                        record_episode = True
+                        record_episode_presses = 0
+                    if (record_episode_presses < RECORD_EPISODE_MAX_PRESSES
+                            and record_total_presses < RECORD_TOTAL_MAX_PRESSES):
+                        self._delay_action()
+                        if self._press_f():
+                            record_episode_presses += 1
+                            record_total_presses += 1
+                            self.log("个人记录 → F 放入背包")
+                    if phase in ("FIGHTING", "SETTLEMENT") and pulled and not counted:
+                        counted = True
                         self.caught += 1
                         self.on_count(self.caught)
                         self.log(f"✓ 钓到记录鱼! 已钓 {self.caught}/{count}")
                         pulled = False
-                        last_progress = self._clock()
-                        continue
-
-                    now = self._clock()
-
-
-                    dk = self.rec.qte_disc(f)
-                    if dk:
-                        current_ad = None
-                        if dk != disc_key:
-                            disc_key = dk
-                            disc_press_at = now + random.uniform(*self.DISC_PRESS_DELAY)
-                            disc_pressed = False
-                        if now >= disc_press_at and (not disc_pressed or (now - last_disc_press) > 0.45):
-                            self._press_key(dk)
-                            self.log(f"QTE 按键:{dk}")
-                            disc_pressed = True
-                            last_disc_press = now
                         last_progress = now
-                        self._sleep(0.02)
-                        continue
+                    if phase in ("FIGHTING", "SETTLEMENT"):
+                        phase = "SETTLEMENT"
                     disc_key = None
+                    rapid_key = None
+                    self._sleep(0.2)
+                    continue
+                record_episode = False
+                record_episode_presses = 0
 
-
-                    qk = self.rec.qte_key(f)
-                    if qk:
-                        if qk != current_ad:
-                            self.log(f"快速连点:{qk}")
-                            current_ad = qk
-                        last_rapid = now
-                        last_progress = now
-                    if current_ad in ("A", "D") and now - last_rapid <= 0.30:
-                        self._tap(current_ad)
-                        if now - last_progress > 15.0:
-                            self.log("✗ 收线超时,重抛")
-                            current_ad = None
-                            pulled = False
-                        continue
-                    current_ad = None
-
-
-                    if self.rec.is_success(f):
-                        self.caught += 1
-                        self.on_count(self.caught)
-                        self.log(f"✓ 钓到! 已钓 {self.caught}/{count}")
-                        pulled = False
+                # 拉杆窗口很短，立刻重取新帧复核，不在两次截图之间随机等待。
+                if phase in ("CASTING", "WAITING") and state == "HOOK_PROMPT":
+                    seen_at = time.monotonic()
+                    confirm = self._grab(sct, hwnd)
+                    confirm_state = self.rec.classify(confirm)[0] if confirm is not None else None
+                    if confirm_state == "HOOK_PROMPT" and self._click(hwnd):
+                        hook_retry_until = seen_at + self.HOOK_RETRY_WINDOW_S
+                        elapsed = round((time.monotonic() - seen_at) * 1000)
+                        dev_log(f"[钓鱼] 拉杆请求 input={self._rod_input} 复核及点击={elapsed}ms")
+                        self._dbg(frame, "hookfire")
+                        self.log(f"上钩 → 拉杆（{self._rod_input}）")
+                        pulled = True
+                        counted = False
+                        phase = "FIGHTING"
+                        end_streak = 0
+                        disc_key = None
+                        rapid_key = None
                         last_progress = self._clock()
-                        self._sleep(0.15)
+                        self._sleep(0.065)
                         continue
-                    if now - last_progress > 15.0:
-                        self.log("✗ 脱钩(超时),重抛")
-                        pulled = False
+                    dev_log(f"[钓鱼] 拉杆未发送 复核={confirm_state} scores={scores}")
+                    if confirm_state == "FISHING_READY":
+                        phase = "READY"
+                    elif confirm_state == "WAITING_FOR_BITE":
+                        phase = "WAITING"
                     self._sleep(0.03)
                     continue
 
-
-                if self.rec.is_record_screen(f):
-                    self._dbg(f, "record")
-                    self._delay_action()
-                    self._press_f()
-                    self.log("个人记录 → F 放入背包")
-                    last_progress = self._clock()
-                    self._sleep(0.5)
+                if phase == "READY":
+                    if state == "FISHING_READY":
+                        if last_cast is None or now - last_cast >= 2.0:
+                            recheck_start = time.monotonic()
+                            if adjusted_retry:
+                                adjusted_retry = False
+                                check = frame
+                                check_state = state
+                            else:
+                                if not (self._sync_rod and consec_cast_fail and not game_focused(hwnd)):
+                                    self._delay_cast()
+                                check = self._grab(sct, hwnd)
+                                check_state = self.rec.classify(check)[0] if check is not None else None
+                            if self._sync_rod and consec_cast_fail:
+                                dev_log(f"[钓鱼] 重试复核={check_state} 耗时={time.monotonic()-recheck_start:.2f}s")
+                            if check_state == "WAITING_FOR_BITE":
+                                phase = "WAITING"
+                                last_progress = self._clock()
+                                continue
+                            if check_state == "FISHING_READY":
+                                if not self._click(hwnd, casting=True):
+                                    if self._rod_input == "后台同步" and not self._stopped() and self._foreground():
+                                        self._dbg(check, "cast_sync_timeout")
+                                        self._require_foreground("后台抛竿消息未确认送达")
+                                        last_cast = None
+                                        consec_cast_fail = 0
+                                        last_progress = self._clock()
+                                    self._sleep(0.1)
+                                    continue
+                                cast_count += 1
+                                cast_frames = changed_frames = ready_frames = 0
+                                cast_ocr_s = 0.0
+                                cast_sample = (cv2.resize(normalize(check), (96, 54))
+                                               if self._rod_input != "前台" else None)
+                                dev_log(f"[钓鱼] 抛竿请求 input={self._rod_input} attempt={consec_cast_fail + 1}")
+                                self.log(f"抛竿(目标 {self.caught + 1}/{count}) · {self._rod_input}")
+                                t_now = self._clock()
+                                last_cast = t_now
+                                cast_at = t_now
+                                phase = "CASTING"
+                                next_cast_error_check = t_now
+                                wait_streak = 0
+                                last_progress = t_now
+                                continue
+                            self._sleep(0.03)
+                            continue
+                        self._sleep(0.15)
+                        continue
+                    if state == "WAITING_FOR_BITE":
+                        phase = "WAITING"
+                        last_progress = now
+                        self.log("检测到已抛竿，接管等待咬钩")
+                        continue
+                    self._sleep(0.1)
                     continue
 
-
-
-                now = self._clock()
-                bs, _ = self.rec.button_state(f)
-                if (bs != "ready" and cast_pending and not err_checked
-                        and now - cast_t > ERR_CHECK_S
-                        and now >= next_cast_error_check):
-                    next_cast_error_check = now + 0.22
-                    bait_error = self.rec.cast_error(f)
-                    if bait_error in ("not_water", "shallow", "invalid_position"):
-                        self._save_debug(f, "cast_position_invalid")
-                        self.log(f"落杆失败:{_CAST_REASON[bait_error]}，结束本次并交由每日任务重试")
-                        break
-                    if bait_error in ("bait_wrong", "bait_empty"):
-                        self._save_debug(f, bait_error)
-                        bait_switches += 1
-                        if bait_switches > MAX_BAIT_SWITCHES:
-                            self.log("鱼饵自动更换次数达到上限，停止钓鱼")
-                            break
-                        self.log(f"检测到{_CAST_REASON[bait_error]}，开始更换允许的鱼饵")
-                        if not self._equip_allowed_bait(sct, hwnd, bait_error):
-                            break
-                        cast_pending = False
-                        err_checked = False
+                if phase == "CASTING":
+                    if cast_sample is not None:
+                        sample = cv2.resize(frame, (96, 54))
+                        cast_frames += 1
+                        ready_frames += int(state == "FISHING_READY")
+                        changed_frames += int(not np.array_equal(sample, cast_sample))
+                        cast_sample = sample
+                    if state == "WAITING_FOR_BITE":
+                        wait_streak += 1
+                        if wait_streak < 2:
+                            self._sleep(0.05)
+                            continue
+                        phase = "WAITING"
+                        dev_log(f"[钓鱼] 抛竿后已进入等待 input={self._rod_input}")
+                        wait_streak = 0
                         consec_cast_fail = 0
-                        last_cast = 0.0
-                        last_progress = self._clock()
+                        cast_adjust = 0
+                        self._cast_camera_step = self.INITIAL_CAST_CAMERA_STEP_PX
+                        self._last_cast_error = None
+                        last_progress = now
                         continue
-
-
-                if bs == "ready":
                     wait_streak = 0
-                    if pulled:
-                        self.log("✗ 脱钩,未钓到,重抛")
-                        pulled = False
-                    now = self._clock()
-
-                    if (cast_pending and not err_checked
-                            and now - cast_t > ERR_CHECK_S
-                            and now >= next_cast_error_check):
-                        next_cast_error_check = now + 0.22
-                        if self.rec.is_level_cap(f):
-                            err_checked = True
-                            self._save_debug(f, "level_cap")
-                            self.log("已达等级上限(脚本不处理),停机")
+                    timed_out = now - cast_at >= CAST_CONFIRM_S
+                    # 大部分帧只有水面。疑似提示立即识别，超时前不依赖亮度预筛。
+                    if timed_out or (now >= next_cast_error_check and (
+                            self.rec.has_cast_notice(frame) or
+                            (state == "UNKNOWN" and now - cast_at > ERR_CHECK_S))):
+                        ocr_start = time.monotonic()
+                        if self.rec.is_level_cap(frame):
+                            self._save_debug(frame, "level_cap")
+                            stop_reason = "已达等级上限"
                             break
-                        err = self.rec.cast_error(f)
-                        if err is not None:
-                            err_checked = True
+                        err = self.rec.cast_error(frame)
+                        cast_ocr_s += time.monotonic() - ocr_start
+                        next_cast_error_check = self._clock() + 0.4
                         if err in ("bait_wrong", "bait_empty"):
-                            self._save_debug(f, err)
+                            self._save_debug(frame, err)
                             bait_switches += 1
                             if bait_switches > MAX_BAIT_SWITCHES:
-                                self.log("鱼饵自动更换次数达到上限，停止钓鱼")
+                                stop_reason = "鱼饵自动更换次数达到上限"
                                 break
                             self.log(f"检测到{_CAST_REASON[err]}，开始更换允许的鱼饵")
                             if not self._equip_allowed_bait(sct, hwnd, err):
+                                stop_reason = "未能更换鱼饵"
                                 break
-                            cast_pending = False
-                            err_checked = False
+                            phase = "READY"
                             consec_cast_fail = 0
-                            last_cast = 0.0
+                            last_cast = None
                             last_progress = self._clock()
                             continue
                         if err in ("too_close", "too_far"):
                             cast_adjust += 1
                             if cast_adjust > MAX_ADJUST:
-                                self._save_debug(f, "cast_adjust_fail")
-                                self.log(f"落杆位置调整 {MAX_ADJUST} 次仍失败({_CAST_REASON[err]}),停机")
+                                self._save_debug(frame, "cast_adjust_fail")
+                                stop_reason = f"落杆位置调整 {MAX_ADJUST} 次仍失败（{_CAST_REASON[err]}）"
                                 break
                             if not self._adjust_cast_camera(err, cast_adjust):
-                                self.log("落杆镜头调整失败，停止钓鱼")
+                                stop_reason = "落杆镜头调整失败"
                                 break
-                            cast_pending = False
-                            last_cast = 0.0
+                            phase = "READY"
+                            last_cast = None
                             adjusted_retry = True
                             consec_cast_fail = 0
                             last_progress = self._clock()
-                        elif err in ("not_water", "shallow", "invalid_position"):
-                            self._save_debug(f, "cast_err")
-                            self.log(f"落杆失败:{_CAST_REASON[err]}(脚本不处理),停机")
-                            break
-
-                    if cast_pending and now - cast_t > CAST_CONFIRM_S:
-                        consec_cast_fail += 1
-                        cast_pending = False
-                        self.log(f"抛竿未进入等待({consec_cast_fail}/{MAX_CAST_FAIL})")
-                        if consec_cast_fail >= MAX_CAST_FAIL:
-                            self._save_debug(f, "cast_fail")
-                            self.log("连续多次抛竿无效,疑似缺饵/朝向不对/钓点异常,停机")
-                            break
-
-                    if not cast_pending and now - last_cast > 2.0:
-                        if adjusted_retry:
-
-                            adjusted_retry = False
-                        else:
-                            self._delay_cast()
-                        self._click(hwnd)
-                        cast_count += 1
-                        self.log(f"抛竿(目标 {self.caught + 1}/{count})")
-                        t_now = self._clock()
-                        last_cast = t_now
-                        cast_t = t_now
-                        cast_pending = True
-                        err_checked = False
-                        last_progress = t_now
-                    self._sleep(0.15)
-                elif bs == "wait":
-                    if cast_pending:
-                        wait_streak += 1
-                        if wait_streak < 2:
-                            self._sleep(0.05)
                             continue
+                        if err in ("not_water", "shallow", "invalid_position"):
+                            self._save_debug(frame, "cast_err")
+                            stop_reason = f"落杆失败：{_CAST_REASON[err]}，请调整位置或朝向"
+                            break
+                    if timed_out:
+                        consec_cast_fail += 1
+                        trace = (f" changed={changed_frames}/{cast_frames} 抛竿按钮={ready_frames}/{cast_frames}"
+                                 if cast_sample is not None else "")
+                        dev_log(f"[钓鱼] 抛竿未生效 input={self._rod_input} state={state}{trace} "
+                                f"总耗时={self._clock()-cast_at:.2f}s OCR={cast_ocr_s:.2f}s scores={scores}")
+                        if self._rod_input == "后台异步" and state == "FISHING_READY":
+                            self._dbg(frame, "cast_post_fail")
+                            self._sync_rod = True
+                            self.log("后台按钮未生效，复核后向游戏画面落点发送一次限时同步点击")
+                        elif self._rod_input == "后台同步" and state == "FISHING_READY":
+                            self._dbg(frame, "cast_sync_fail")
+                            reason = "后台画面未检测到变化" if not changed_frames else "后台画面在更新，但抛竿未生效"
+                            self._require_foreground(reason)
+                            phase = "READY"
+                            last_cast = None
+                            consec_cast_fail = 0
+                            last_progress = self._clock()
+                            continue
+                        else:
+                            self.log(f"抛竿未进入等待({consec_cast_fail}/{MAX_CAST_FAIL})")
+                        if consec_cast_fail >= MAX_CAST_FAIL:
+                            self._save_debug(frame, "cast_fail")
+                            stop_reason = ("连续多次抛竿无效，游戏可能不接受后台输入，请停用后台控制"
+                                           if background_enabled() else "连续多次抛竿无效，请检查鱼饵和朝向")
+                            break
+                        phase = "READY"
+                        continue
+                    self._sleep(0.15)
+                    continue
 
-                        cast_pending = False
-                        consec_cast_fail = 0
-                        cast_adjust = 0
-                        self._cast_camera_step = self.INITIAL_CAST_CAMERA_STEP_PX
-                        self._last_cast_error = None
-                    else:
-                        wait_streak = 0
-                    last_progress = self._clock()
-                    self._sleep(0.05)
-                else:
-                    if pulled and self._clock() - pull_t > 12.0:
-                        self.log("✗ 脱钩(超时未见渔获),重抛")
+                if phase == "WAITING":
+                    if state == "FISHING_READY":
+                        phase = "READY"
+                    self._sleep(0.03)
+                    continue
+
+                if phase == "FIGHTING":
+                    if self.rec.is_success(frame):
+                        if not counted:
+                            counted = True
+                            self.caught += 1
+                            self.on_count(self.caught)
+                            self.log(f"✓ 钓到! 已钓 {self.caught}/{count}")
                         pulled = False
-                    if self._clock() - last_progress > IDLE_STOP_S:
-                        self._save_debug(f, "stuck")
-                        self.log("长时间无可识别钓鱼状态,停止(可能离开钓点/异常界面)")
-                        break
-                    self._sleep(0.1)
+                        phase = "SETTLEMENT"
+                        settle_streak = 0
+                        disc_key = None
+                        rapid_key = None
+                        last_progress = now
+                        self._sleep(0.15)
+                        continue
+                    if state in ("FISHING_READY", "WAITING_FOR_BITE"):
+                        end_streak += 1
+                        if end_streak >= 2:
+                            if not counted:
+                                self.log("✗ 脱钩/结束,重抛")
+                            pulled = False
+                            counted = False
+                            phase = "READY" if state == "FISHING_READY" else "WAITING"
+                            end_streak = 0
+                            disc_key = None
+                            rapid_key = None
+                            last_progress = now
+                        self._sleep(0.03)
+                        continue
+                    end_streak = 0
+
+                    dk = self.rec.qte_disc(frame)
+                    if dk is not None:
+                        rapid_key = None
+                        if dk != disc_key and self._press_key(dk):
+                            disc_key = dk
+                            self.log(f"QTE 按键:{dk}")
+                        disc_last_seen = now
+                        last_progress = now
+                        self._sleep(0.02)
+                        continue
+                    if disc_key is not None and now - disc_last_seen > DISC_GRACE_S:
+                        disc_key = None
+
+                    key, rapid = self.rec.qte_prompt(frame)
+                    if key is not None and rapid:
+                        if disc_key is not None:
+                            disc_key = None
+                        if key != rapid_key:
+                            self.log(f"快速连点:{key}")
+                        rapid_key = key
+                        self._tap(key)
+                        last_progress = now
+                        continue
+                    rapid_key = None
+
+                    if now - last_progress > FIGHT_TIMEOUT_S:
+                        self.log("✗ 脱钩(超时),重抛")
+                        pulled = False
+                        counted = False
+                        phase = "READY"
+                        disc_key = None
+                        rapid_key = None
+                        self._sleep(0.03)
+                        continue
+                    self._sleep(0.03)
+                    continue
+
+                if phase == "SETTLEMENT":
+                    if state in ("FISHING_READY", "WAITING_FOR_BITE"):
+                        settle_streak += 1
+                        if settle_streak >= 2:
+                            phase = "READY" if state == "FISHING_READY" else "WAITING"
+                            last_cast = None
+                            settle_streak = 0
+                            pulled = False
+                            counted = False
+                            last_progress = now
+                            continue
+                    else:
+                        settle_streak = 0
+                    self._sleep(0.15)
+                    continue
+
+                self._sleep(0.1)
           finally:
             self._release_all()
         dt = self._clock() - t_start
         mins = dt / 60.0
         rate = (self.caught / mins) if mins > 0 else 0.0
-        self.log(f"钓鱼结束,共钓到 {self.caught} 条 · 抛竿 {cast_count} 次 · "
+        if stop_reason:
+            dev_log(f"钓鱼停止: {stop_reason} phase={phase} caught={self.caught}/{count}")
+        result = f"{stop_reason} · " if stop_reason else ""
+        self.log(f"{result}钓鱼结束,共钓到 {self.caught} 条 · 抛竿 {cast_count} 次 · "
                  f"用时 {int(dt // 60)}分{int(dt % 60)}秒 · 约 {rate:.1f} 条/分")
 
 

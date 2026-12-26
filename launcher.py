@@ -9,15 +9,14 @@ import time
 import winreg
 
 import cv2
-import numpy as np
-import win32con
 import win32gui
-import win32ui
 
 from capture import GameCapture
+from config import background_enabled
+from window_input import send_message_bounded
 from fishing.matcher import _get_ocr
 from daily.tasks.monthly_card import read_monthly_card
-from winenv import activate_game_window, can_auto_activate_game, is_foreground
+from winenv import activate_game_window, can_auto_activate_game, game_available, is_foreground
 from runtime_guard import (dev_log, input_allowed, release_known_keys,
                            safe_click_norm, safe_press_key)
 
@@ -247,7 +246,6 @@ def _same_process_on_top(h, sx, sy) -> bool:
 
 
 WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x0200, 0x0201, 0x0202
-WM_KEYDOWN, WM_KEYUP = 0x0100, 0x0101
 MK_LBUTTON = 0x0001
 _CWP_SKIP = 0x0001 | 0x0002 | 0x0004
 
@@ -259,33 +257,15 @@ class _POINT(ctypes.Structure):
 _u32 = ctypes.windll.user32
 _u32.ChildWindowFromPointEx.restype = ctypes.c_void_p
 _u32.ChildWindowFromPointEx.argtypes = [ctypes.c_void_p, _POINT, ctypes.c_uint]
-_u32.SendMessageTimeoutW.restype = ctypes.c_void_p
-_u32.SendMessageTimeoutW.argtypes = [
-    ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t,
-    ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_size_t),
-]
-
-SMTO_ABORTIFHUNG = 0x0002
-
-
-def _send_message_bounded(hwnd, msg, wparam, lparam, timeout_ms=250) -> bool:
-    '同步投递一条窗口消息，但目标线程卡死时最多等待 timeoutms。'
-    result = ctypes.c_size_t()
-    try:
-        ok = _u32.SendMessageTimeoutW(
-            ctypes.c_void_p(hwnd), int(msg), ctypes.c_size_t(wparam),
-            ctypes.c_ssize_t(lparam), SMTO_ABORTIFHUNG, int(timeout_ms),
-            ctypes.byref(result))
-        return bool(ok)
-    except Exception as exc:
-        dev_log("SendMessageTimeout 后台输入失败", exc)
-        return False
 
 
 def _send_or_post(hwnd, msg, wparam, lparam) -> bool:
     '优先确认目标已处理消息；超时后退回异步投递，绝不切换前台。'
-    if _send_message_bounded(hwnd, msg, wparam, lparam):
-        return True
+    try:
+        if send_message_bounded(hwnd, msg, wparam, lparam):
+            return True
+    except Exception as exc:
+        dev_log("SendMessageTimeout 后台输入失败", exc)
     try:
         win32gui.PostMessage(hwnd, msg, wparam, lparam)
         return True
@@ -327,20 +307,6 @@ def _post_click_client(top_hwnd, cx, cy) -> bool:
         return False
 
 
-def _post_key(top_hwnd, vk) -> bool:
-    '后台按键:PostMessage WMKEYDOWN/KEYUP(同类脚本 keyboard=PostMessage 同款)。'
-    try:
-        l, t, r, b = win32gui.GetClientRect(top_hwnd)
-        tgt, _ = _deep_child_at(top_hwnd, (r - l) // 2, (b - t) // 2)
-        win32gui.PostMessage(tgt, WM_KEYDOWN, vk, 0x00000001)
-        time.sleep(0.03)
-        win32gui.PostMessage(tgt, WM_KEYUP, vk, 0xC0000001)
-        return True
-    except Exception as exc:
-        dev_log("后台消息按键失败", exc)
-        return False
-
-
 def _restore_no_activate(hwnd) -> bool:
     '恢复最小化窗口但不激活、不置顶，供 PrintWindow 继续后台识别。'
     try:
@@ -355,51 +321,6 @@ def _restore_no_activate(hwnd) -> bool:
     except Exception as exc:
         dev_log("后台恢复启动器失败", exc)
         return False
-
-
-def _print_window_bgr(hwnd):
-    '后台截图:PrintWindow(PWCLIENTONLY|PWRENDERFULLCONTENT)取窗口自身客户区画面。'
-    dc = mfc = mem = bmp = None
-    try:
-        l, t, r, b = win32gui.GetClientRect(hwnd)
-        w, h = r - l, b - t
-        if w <= 0 or h <= 0:
-            return None
-        dc = win32gui.GetDC(hwnd)
-        mfc = win32ui.CreateDCFromHandle(dc)
-        mem = mfc.CreateCompatibleDC()
-        bmp = win32ui.CreateBitmap()
-        bmp.CreateCompatibleBitmap(mfc, w, h)
-        mem.SelectObject(bmp)
-        ok = _u32.PrintWindow(ctypes.c_void_p(hwnd), ctypes.c_void_p(mem.GetSafeHdc()), 3)
-        if not ok:
-            return None
-        bits = bmp.GetBitmapBits(True)
-        return np.ascontiguousarray(np.frombuffer(bits, np.uint8).reshape(h, w, 4)[:, :, :3])
-    except Exception as exc:
-        dev_log("PrintWindow 后台截图失败", exc)
-        return None
-    finally:
-        try:
-            if bmp is not None:
-                win32gui.DeleteObject(bmp.GetHandle())
-        except Exception:
-            pass
-        try:
-            if mem is not None:
-                mem.DeleteDC()
-        except Exception:
-            pass
-        try:
-            if mfc is not None:
-                mfc.DeleteDC()
-        except Exception:
-            pass
-        try:
-            if dc is not None:
-                win32gui.ReleaseDC(hwnd, dc)
-        except Exception:
-            pass
 
 
 def launch_game_exe(path):
@@ -495,6 +416,8 @@ class GameLauncher:
         h = self._hwnd
         if not h:
             return False
+        if background_enabled():
+            return game_available(h)
         fg = win32gui.GetForegroundWindow()
         if fg == h:
             return True
@@ -507,6 +430,8 @@ class GameLauncher:
     def _prepare_game_ui_input(self, reason: str) -> bool:
         '在游戏内界面首次需要输入时完成唯一一次前台交接。'
         h = int(self._hwnd or 0)
+        if background_enabled():
+            return game_available(h)
         if h and is_foreground(h):
             self._foreground_handoff_attempted = True
             self._foreground_handoff_done = True
@@ -584,7 +509,8 @@ class GameLauncher:
         if not h:
             return "gone", 0
         if win32gui.IsIconic(h):
-
+            if background_enabled():
+                return "min", h
             if h not in self._restored_hwnds:
                 self._restored_hwnds.add(h)
                 self.log("检测到启动器/游戏最小化 → 后台无激活恢复一次")
@@ -614,21 +540,15 @@ class GameLauncher:
         return _post_click_client(h, int(pt[0] * cw), int(pt[1] * ch))
 
     def _click_game_ui(self, pt) -> bool:
-        '仅在游戏已经位于前台时发送真实鼠标点击。'
+        '按当前窗口模式点击游戏界面。'
         if not self._prepare_game_ui_input("游戏界面"):
             return False
         return safe_click_norm(
             self._hwnd, pt, self._stopped, self._foreground, self.log, 0.03)
 
-    def _press_esc_bg(self) -> bool:
-        '后台 ESC(PostMessage,不需要前台)。'
-        if self._stopped() or not input_allowed():
-            return False
-        return _post_key(self._hwnd, self.VK_ESC)
-
     def _press_esc(self) -> bool:
         return safe_press_key(
-            self.VK_ESC, self._stopped, self._foreground, self.log, 0.05)
+            self.VK_ESC, self._stopped, self._foreground, self.log, 0.05, hwnd=self._hwnd)
 
 
     def _ocr_join(self, f, roi) -> str:
@@ -830,9 +750,9 @@ class GameLauncher:
                         continue
 
 
-                    f = _print_window_bgr(gw)
-                    if f is None and self._visible_state(gw) == "top":
-                        cap.hwnd = gw
+                    cap.rebind(gw)
+                    f = cap.grab_window()
+                    if f is None and not background_enabled() and self._visible_state(gw) == "top":
                         f = cap.grab()
                     if f is None:
                         time.sleep(self.TICK)

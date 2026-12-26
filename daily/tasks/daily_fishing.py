@@ -412,28 +412,39 @@ class DailyFishingTask(DailyTask):
             return True
         return False
 
-    def _close_final_settlements(self, recognizer) -> None:
-        '清理第三条鱼的结算层；个人记录按 F，普通渔获提示等待自然消失。'
+    def _close_final_settlements(self, recognizer) -> bool:
+        '清理第三条鱼的结算层；普通结算只等待消退，个人记录同一连续 episode 最多按一次 F。'
         if recognizer is None:
             dev_log("[daily fishing] 第三条结算清理跳过: recognizer=None")
-            return
+            return False
         ctx = self.ctx
         last_state = "UNKNOWN"
-        for attempt in range(12):
+        record_episode = False
+        record_episode_pressed = False
+        for attempt in range(20):
             if ctx.should_stop():
-                return
+                return False
             frame = ctx.grab()
             if frame is None:
                 ctx.sleep(0.15)
                 continue
             if recognizer.is_record_screen(frame):
-                ctx.log(f"{self.name}:关闭第三条鱼的个人记录界面")
-                dev_log(f"[daily fishing] 第三条结算层 attempt={attempt + 1} type=record action=F")
-                if not ctx.press("f"):
-                    dev_log("[daily fishing] 第三条个人记录层按 F 失败")
-                    return
-                ctx.sleep(0.55)
+                if not record_episode:
+                    record_episode = True
+                    record_episode_pressed = False
+                if not record_episode_pressed:
+                    ctx.log(f"{self.name}:关闭第三条鱼的个人记录界面")
+                    dev_log(f"[daily fishing] 第三条结算层 attempt={attempt + 1} type=record action=F")
+                    if not ctx.press("f"):
+                        dev_log("[daily fishing] 第三条个人记录层按 F 失败")
+                        return False
+                    record_episode_pressed = True
+                    ctx.sleep(0.55)
+                    continue
+                ctx.sleep(0.20)
                 continue
+            record_episode = False
+            record_episode_pressed = False
             state, scores = recognizer.classify(frame)
             last_state = state
             reward_visible = recognizer.is_success(frame)
@@ -445,10 +456,11 @@ class DailyFishingTask(DailyTask):
                 continue
             if state in self.FISHING_ACTIVE_STATES:
                 dev_log(f"[daily fishing] 第三条结算层已清空 state={state}")
-                return
+                return True
             ctx.sleep(0.20)
         dev_log(f"[daily fishing] 第三条结算清理到达等待上限 last_state={last_state}; "
                 "交由 ESC 退出链继续处理")
+        return False
 
     def _exit_fishing_mode(self, recognizer, *, reason: str = "三次钓鱼完成") -> bool:
         '三条完成后最多按两次 ESC；钓鱼状态消失是主判据，HUD 提供退出正证据。'

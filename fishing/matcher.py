@@ -11,7 +11,7 @@ import numpy as np
 
 from .template_bank import (
     DEFAULT_SCALES, FAST_SCALES, TemplateBank, crop as _crop, match_scales,
-    normalize, pp_gray,
+    match_prepared_scales, normalize, pp_gray, prepare_scales,
 )
 
 
@@ -82,6 +82,8 @@ ROI_DISC = (0.14, 0.10, 0.90, 0.82)
 _QTE_LS = (40, 48)
 
 CLICK_POINT = (0.568, 0.574)
+# 1920 × 1080 样本右下角圆形抛竿/拉杆按钮中心，避开上方标签。
+ROD_BUTTON_POINT = (1807 / 1920, 934 / 1080)
 
 
 
@@ -117,20 +119,22 @@ def _iou(a: np.ndarray, b: np.ndarray) -> float:
 
 class FishingRecognizer:
     BLACK_MEAN = 12.0
-    BTN_MIN = 0.45
+    BTN_MIN = 0.80
+    BTN_MARGIN = 0.12
     BANNER_HOOK = 0.70
     SUCCESS_TH = 0.72
+    SUCCESS_OCR_GATE = 0.45
     RECORD_TH = 0.75
     QTE_IOU_TH = 0.55
     QTE_IOU_MARGIN = 0.10
-    RAPID_TH = 0.50
+    RAPID_TH = 0.55
     DISC_IOU_TH = 0.55
     DISC_IOU_MARGIN = 0.06
 
 
 
     KEY_TPLS = ("ready_button.png", "wait_button.png", "hook_button.png", "hook_banner.png",
-                "f_putbag.png", "f_putbag_mask.png",
+                "f_putbag.png", "f_putbag_mask.png", "success_exp.png",
                 "qte_A.png", "qte_A_letmask.png", "qte_D.png", "qte_D_letmask.png", "qte_text.png")
 
     def __init__(self) -> None:
@@ -149,9 +153,16 @@ class FishingRecognizer:
         self.bank.register("wait",   "wait_button.png",  ROI_BUTTON, self.BTN_MIN, pre="gray", scales=FAST_SCALES)
         self.bank.register("hook",   "hook_button.png",  ROI_BUTTON, self.BTN_MIN, pre="gray", scales=FAST_SCALES)
         self.bank.register("banner", "hook_banner.png",  ROI_BANNER, self.BANNER_HOOK, pre="gray", scales=FAST_SCALES)
+        # 鼠标图标会随动画变亮；保留上方的“抛竿 / 取消 / 拉杆”文字用于复核。
+        self._button_text = {
+            name: prepare_scales(self.bank.template(name)[:bottom], FAST_SCALES)
+            for name, bottom in (("ready", 25), ("wait", 27), ("hook", 27))
+        }
 
         self.bank.register("fbag",   "f_putbag.png",     ROI_FBAG,   self.RECORD_TH, pre="gray",
                            scales=DEFAULT_SCALES, mask="f_putbag_mask.png")
+        self.bank.register("success_exp", "success_exp.png", ROI_SUCCESS,
+                           self.SUCCESS_TH, pre="gray", scales=DEFAULT_SCALES)
 
 
         for k in ("A", "D", "W", "S"):
@@ -179,33 +190,53 @@ class FishingRecognizer:
                     self._disc_fish.append(m)
 
 
+    def _button_decision(self, frame: np.ndarray, *, normalized: bool = False):
+        'ready/wait/hook 的唯一按钮判定:最低分 + 领先差共同确认,有歧义一律 none。'
+        f = frame if normalized else self.bank.norm(frame)
+        scores = {name: self.bank.score(name, f, normalized=True)
+                  for name in ("ready", "wait", "hook")}
+        if max(scores.values()) < self.BTN_MIN:
+            sub = pp_gray(_crop(f, ROI_BUTTON))
+            for name, prepared in self._button_text.items():
+                scores[name] = max(scores[name], match_prepared_scales(sub, prepared))
+        ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+        name, top = ranked[0]
+        second = ranked[1][1] if len(ranked) > 1 else 0.0
+        if top < self.BTN_MIN or top - second < self.BTN_MARGIN:
+            return "none", top, scores
+        return name, top, scores
+
     def is_hook(self, frame: np.ndarray) -> bool:
-        '快速判上钩:中央"上钩啦"横幅 或 右下按钮变"拉杆"任一命中。'
-        f = self.bank.norm(frame)
-        if self.bank.score("banner", f, normalized=True) >= self.BANNER_HOOK:
-            return True
-        s_hook = self.bank.score("hook", f, normalized=True)
-        s_wait = self.bank.score("wait", f, normalized=True)
-        s_ready = self.bank.score("ready", f, normalized=True)
+        '快速判上钩:中央"上钩啦"横幅 或 统一按钮判定为 hook。'
+        if not self.ready:
+            return False
+        return self.classify(frame)[0] == "HOOK_PROMPT"
 
-        return s_hook >= 0.6 and s_hook >= max(s_wait, s_ready) + 0.10
-
-    def is_success(self, frame: np.ndarray) -> bool:
-        '成功=奖励区(左侧中偏下)出现渔获:含『鱼』或『×1/x1/1』。'
+    def _success_ocr(self, frame: np.ndarray) -> bool:
+        '左侧奖励区 OCR 补充:渔获名含『鱼』或出现『×1』式数量。'
         h, w = frame.shape[:2]
         sub = frame[int(0.45 * h):int(0.75 * h), 0:int(0.32 * w)]
-        try:
-            res, _ = _get_ocr()(sub)
-        except Exception:
-            return False
-        if not res:
-            return False
-        txt = "".join(t[1] for t in res)
+        txt = self._ocr_text(sub)
         return ("鱼" in txt) or bool(_QTY_RE.search(txt))
 
+    def is_success(self, frame: np.ndarray) -> bool:
+        '成功=奖励区出现渔获:先走 success_exp 模板;模板不命中且接近时才用左侧 ROI OCR 补充。'
+        if not self.ready:
+            return False
+        f = self.bank.norm(frame)
+        score = self.bank.score("success_exp", f, normalized=True)
+        if score >= self.SUCCESS_TH:
+            return True
+        if score < self.SUCCESS_OCR_GATE:
+            return False
+        return self._success_ocr(f)
+
     def is_waiting(self, frame: np.ndarray) -> bool:
-        '判是否进入等待咬钩(取消按钮),用于确认抛竿成功。'
-        return self.bank.hit("wait", frame)
+        '判是否进入等待咬钩(取消按钮),与 button_state 共用同一按钮判定。'
+        if not self.ready:
+            return False
+        name, _, _ = self._button_decision(frame)
+        return name == "wait"
 
     @staticmethod
     def _ocr_text(sub: np.ndarray, min_conf: float = 0.5) -> str:
@@ -226,6 +257,15 @@ class FishingRecognizer:
             except (IndexError, ValueError, TypeError):
                 out.append(t[1])
         return "".join(out)
+
+    @staticmethod
+    def has_cast_notice(frame: np.ndarray) -> bool:
+        '在归一化帧预筛亮色提示，超时前仍须无条件做完整 OCR。'
+        for roi in (ROI_CAST_MSG, ROI_LEVELCAP):
+            bright = cv2.inRange(_crop(frame, roi), (200, 200, 200), (255, 255, 255))
+            if cv2.countNonZero(bright) >= 96:
+                return True
+        return False
 
     def cast_error(self, frame: np.ndarray) -> str | None:
         '落杆错误提示(顶部中央白字横幅)→ OCR 关键字:。'
@@ -321,7 +361,7 @@ class FishingRecognizer:
         return self.bank.hit("fbag", frame)
 
     def qte_prompt(self, frame: np.ndarray) -> tuple[str | None, bool]:
-        '特殊收线提示识别,返回 (key, rapid):。'
+        '特殊收线提示识别,返回 (key, rapid):rapid 仅方向字形与"快速连点"文本同时确认才为 True。'
         if not self._letmask:
             return (None, False)
         f = self.bank.norm(frame)
@@ -335,7 +375,9 @@ class FishingRecognizer:
         best_iou, best_k = scored[0]
         second = scored[1][0] if len(scored) > 1 else 0.0
         key = best_k if (best_iou >= self.QTE_IOU_TH and best_iou - second >= self.QTE_IOU_MARGIN) else None
-        return (key, self._rapid_near_cap(sub, l, t, ww, hh))
+        if key is None:
+            return (None, False)
+        return (key, bool(self._rapid_near_cap(sub, l, t, ww, hh)))
 
     def _rapid_near_cap(self, sub: np.ndarray, l: int, t: int, ww: int, hh: int) -> bool:
         '键帽同高带(左右两侧)是否有"快速连点"字样。'
@@ -349,12 +391,12 @@ class FishingRecognizer:
         if x1 - x0 < 12 or y1 - y0 < 8:
             return False
         region = cv2.cvtColor(sub[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
-        base = 2.1 * hh / self._rapid_tpl.shape[0]
-        return match_scales(region, self._rapid_tpl, (base * 0.8, base, base * 1.2)) >= self.RAPID_TH
+        return match_scales(region, self._rapid_tpl, (0.85, 0.95, 1.0, 1.05, 1.15)) >= self.RAPID_TH
 
     def qte_key(self, frame: np.ndarray) -> str | None:
-        '仅返回连点小键帽方向键(兼容旧调用)。'
-        return self.qte_prompt(frame)[0]
+        '仅返回方向字形与"快速连点"文本双确认的连点方向(兼容旧调用)。'
+        key, rapid = self.qte_prompt(frame)
+        return key if rapid else None
 
     def _disc_center_letter(self, g: np.ndarray, cx: int, cy: int) -> np.ndarray | None:
         '取圆心 ±22px 内最大的亮字母连通块 → 归一化字形掩膜。'
@@ -406,40 +448,35 @@ class FishingRecognizer:
         return best_key
 
     def button_state(self, frame: np.ndarray) -> tuple[str, float]:
-        "快速判右下按钮:'ready'/'wait'/'hook'/'none'。"
-        f = self.bank.norm(frame)
-        s_ready = self.bank.score("ready", f, normalized=True)
-        s_wait = self.bank.score("wait", f, normalized=True)
-        s_hook = self.bank.score("hook", f, normalized=True)
-        best = max(s_ready, s_wait, s_hook)
-        if best < self.BTN_MIN:
-            return "none", best
-        if s_ready >= s_wait and s_ready >= s_hook:
-            return "ready", s_ready
-        if s_hook >= s_wait:
-            return "hook", s_hook
-        return "wait", s_wait
+        "快速判右下按钮:'ready'/'wait'/'hook'/'none',与 classify/is_hook/is_waiting 共用判定。"
+        name, top, _ = self._button_decision(frame)
+        return name, top
 
     def scores(self, frame: np.ndarray) -> dict:
         f = self.bank.norm(frame)
         small = cv2.cvtColor(cv2.resize(f, (96, 54)), cv2.COLOR_BGR2GRAY)
+        button, top, bs = self._button_decision(f, normalized=True)
+        ranked = sorted(bs.values(), reverse=True)
+        margin = top - (ranked[1] if len(ranked) > 1 else 0.0)
         return {
             "black_mean": round(float(small.mean()), 1),
-            "ready": round(self.bank.score("ready", f, normalized=True), 3),
-            "wait": round(self.bank.score("wait", f, normalized=True), 3),
-            "hook_btn": round(self.bank.score("hook", f, normalized=True), 3),
+            "ready": round(bs["ready"], 3),
+            "wait": round(bs["wait"], 3),
+            "hook_btn": round(bs["hook"], 3),
             "banner": round(self.bank.score("banner", f, normalized=True), 3),
+            "button": button,
+            "button_margin": round(margin, 3),
         }
 
     def classify(self, frame: np.ndarray) -> tuple[str, dict]:
         s = self.scores(frame)
         if s["black_mean"] < self.BLACK_MEAN:
             return "RESULT_OR_TRANSITION", s
-        if s["banner"] >= self.BANNER_HOOK or (
-            s["hook_btn"] >= self.BTN_MIN and s["hook_btn"] >= max(s["ready"], s["wait"]) + 0.03
-        ):
+        # 残留的上钩横幅不能覆盖已经切回的“取消 / 抛竿”。
+        if s["button"] == "ready":
+            return "FISHING_READY", s
+        if s["button"] == "wait":
+            return "WAITING_FOR_BITE", s
+        if s["banner"] >= self.BANNER_HOOK or s["button"] == "hook":
             return "HOOK_PROMPT", s
-        cand = max(("FISHING_READY", s["ready"]), ("WAITING_FOR_BITE", s["wait"]), key=lambda x: x[1])
-        if cand[1] >= self.BTN_MIN:
-            return cand[0], s
         return "UNKNOWN", s

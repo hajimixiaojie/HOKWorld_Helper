@@ -15,7 +15,7 @@ from combat.recognizer import (
     STUN_COMBAT_ROIS,
 )
 from combat.vision import CombatVisionSnapshot, CombatVisionWorker
-from winenv import find_game_hwnd, is_foreground
+from winenv import find_game_hwnd, game_available
 from runtime_guard import (
     SafeKeyScheduler,
     release_known_keys,
@@ -70,9 +70,8 @@ class CombatBot:
         self._hwnd = 0
         self._key_scheduler = SafeKeyScheduler(
             stop_check=self._stop.is_set,
-            foreground_check=lambda: bool(
-                self._hwnd and is_foreground(self._hwnd)
-            ),
+            foreground_check=lambda: game_available(self._hwnd),
+            hwnd_provider=lambda: self._hwnd,
             log=self.log,
         )
         self._last_foreground: bool | None = None
@@ -150,8 +149,8 @@ class CombatBot:
         if not self._hwnd:
             self.log("未找到游戏窗口，自动战斗已停止")
             return False
-        if not is_foreground(self._hwnd):
-            self.log("游戏不在前台，自动战斗未启动")
+        if not game_available(self._hwnd):
+            self.log("游戏窗口不可用，自动战斗未启动")
             return False
         if not self.profile.has_any_action:
             self.log("战斗配置没有任何动作，请先打开配置文件填写流程")
@@ -296,10 +295,10 @@ class CombatBot:
                 self.log("游戏窗口已关闭，自动战斗停止")
                 self._stop.set()
             return False
-        foreground = bool(self._hwnd and is_foreground(self._hwnd))
+        foreground = game_available(self._hwnd)
         if foreground != self._last_foreground:
             self._last_foreground = foreground
-            self.log("游戏回到前台，自动战斗继续" if foreground else "游戏不在前台，自动战斗已暂停")
+            self.log("游戏窗口可用，自动战斗继续" if foreground else "游戏窗口不可用，自动战斗已暂停")
             if not foreground:
                 self._clear_pending_red_flash()
         if self._vision is not None:
@@ -1517,9 +1516,9 @@ class CombatBot:
         return safe_mouse_button(
             button,
             stop_check=self._stop.is_set,
-            foreground_check=lambda: bool(self._hwnd and is_foreground(self._hwnd)),
+            foreground_check=lambda: game_available(self._hwnd),
             log=self.log,
             hold_s=max(0.01, hold_ms / 1000.0),
-            hwnd=self._hwnd if point is not None else 0,
+            hwnd=self._hwnd,
             point=point,
         )

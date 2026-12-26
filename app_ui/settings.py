@@ -13,7 +13,7 @@ from qfluentwidgets import (
 
 from config import cfg
 from winenv import is_admin, relaunch_as_admin
-from runtime_guard import atomic_write_text, dev_log
+from runtime_guard import atomic_write_text, dev_log, registry
 from version import __version__
 
 from .shared import ScrollInterface
@@ -71,6 +71,12 @@ class SettingsInterface(ScrollInterface):
         self.blacklist_card.clicked.connect(self._edit_blacklist)
         root.addWidget(self.blacklist_card)
 
+        self.background_card = SwitchSettingCard(
+            FIF.GAME, "后台控制（实验性）", "请勿最小化。钓鱼时切回游戏前台会使用真实键鼠。")
+        self.background_card.setChecked(cfg.get("background_control") is True)
+        self.background_card.checkedChanged.connect(self._change_background_control)
+        root.addWidget(self.background_card)
+
         self.auto_close_script_card = SwitchSettingCard(
             FIF.POWER_BUTTON, "自动关闭脚本", "游戏关闭后结束脚本")
         self.auto_close_script_card.setChecked(
@@ -99,6 +105,16 @@ class SettingsInterface(ScrollInterface):
         root.addWidget(self.status_card)
 
         root.addStretch(1)
+
+    def _change_background_control(self, on: bool) -> None:
+        if on == (cfg.get("background_control") is True):
+            return
+        if registry.active():
+            self.background_card.setChecked(not on)
+            InfoBar.warning("任务运行中", "请先停止任务再切换后台控制", duration=3000,
+                            position=InfoBarPosition.TOP, parent=self)
+            return
+        cfg.set("background_control", bool(on))
 
     def _on_auto_close_script_changed(self, on: bool) -> None:
         '保存退出策略，并通知主窗口立即更新进程监控。'

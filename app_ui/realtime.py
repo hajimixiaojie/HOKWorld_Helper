@@ -11,7 +11,7 @@ from qfluentwidgets import (
 )
 
 from app_workers import GatherWorker, LaunchWorker, StoryWorker
-from config import cfg
+from config import background_enabled, cfg
 from winenv import (
     activate_game_window, can_auto_activate_game, find_game_hwnd, is_admin,
     is_foreground,
@@ -178,7 +178,7 @@ class RealtimeInterface(ScrollInterface):
 
     def _start_game_foreground_handoff(self) -> None:
         '启动完成后只尝试一次把正式游戏交到前台。'
-        if self._foreground_handoff_done:
+        if background_enabled() or self._foreground_handoff_done:
             return
         self._focus_retry_left = 1
         self._try_game_foreground()
@@ -263,14 +263,14 @@ class RealtimeInterface(ScrollInterface):
         if self._task_pause_owner:
             self._set_content(f"{self._task_pause_owner}运行中 · 实时检测已暂停")
         else:
-            self._set_content("游戏不在前台 · 已暂停" if auto_paused
+            self._set_content("游戏窗口不可用 · 已暂停" if auto_paused
                               else ("已暂停" if self._paused else "运行中…"))
 
     def _refresh_pause_ui(self) -> None:
         if self._task_pause_owner:
             self._set_paused_ui(f"{self._task_pause_owner}运行中", can_resume=False)
         elif self._auto_paused:
-            self._set_paused_ui("游戏不在前台", can_resume=False)
+            self._set_paused_ui("游戏窗口不可用", can_resume=False)
         elif self._paused:
             self._set_paused_ui()
         else:

@@ -16,7 +16,7 @@ from qfluentwidgets import (
 
 from app_workers import CombatWorker
 from config import cfg
-from winenv import find_game_hwnd, is_foreground
+from winenv import find_game_hwnd, game_available
 from runtime_guard import dev_log, registry, release_known_keys
 
 from .shared import (
@@ -423,7 +423,7 @@ class CombatInterface(ScrollInterface):
         )
 
     def start_from_hotkey(self) -> None:
-        'GUI 主线程处理 F11，只允许游戏处于前台时启动。'
+        'GUI 主线程处理 F11，按当前窗口模式判断是否允许启动。'
         self._start(require_game_foreground=True)
 
     def _start_from_button(self) -> None:
@@ -438,8 +438,8 @@ class CombatInterface(ScrollInterface):
         if not hwnd:
             self._append("未找到游戏窗口")
             return
-        if require_game_foreground and not is_foreground(hwnd):
-            self._append("请先切换到游戏前台，再按 F11")
+        if require_game_foreground and not game_available(hwnd):
+            self._append("请先恢复游戏窗口，再按 F11")
             return
         try:
             from combat.profile import CombatProfile, compile_text_profile

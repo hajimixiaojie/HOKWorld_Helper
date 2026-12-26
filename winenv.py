@@ -8,6 +8,7 @@ import sys
 import win32gui
 import win32process
 
+from config import background_enabled
 from runtime_guard import dev_log
 
 GAME_TITLE = "王者荣耀世界"
@@ -127,6 +128,29 @@ def find_game_hwnd(prefer_foreground: bool = True, exclude_hwnd: int = 0) -> int
 
     found.sort(key=lambda item: (item[3] if prefer_foreground else False, item[1], not item[2]), reverse=True)
     return found[0][0]
+
+
+def game_focused(hwnd: int, point=None) -> bool:
+    '真实输入只允许目标窗口本身在前台，且点击处未被其他窗口遮挡。'
+    try:
+        return bool(hwnd and win32gui.GetForegroundWindow() == hwnd
+                    and win32gui.IsWindowVisible(hwnd) and not win32gui.IsIconic(hwnd)
+                    and win32gui.GetWindowText(hwnd).strip() == GAME_TITLE
+                    and (point is None or win32gui.WindowFromPoint(point) == hwnd))
+    except Exception:
+        return False
+
+
+def game_available(hwnd: int) -> bool:
+    '仅自动化允许后台；录制与窗口激活仍使用真实的 is_foreground。'
+    if not background_enabled():
+        return is_foreground(hwnd)
+    try:
+        return bool(hwnd and win32gui.IsWindow(hwnd) and win32gui.IsWindowVisible(hwnd)
+                    and not win32gui.IsIconic(hwnd)
+                    and win32gui.GetWindowText(hwnd).strip() == GAME_TITLE)
+    except Exception:
+        return False
 
 
 def last_input_tick() -> int | None:

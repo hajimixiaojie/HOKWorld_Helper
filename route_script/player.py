@@ -225,6 +225,7 @@ class RoutePlayer:
                     self._stop.is_set() or self._manual_pause.is_set()
                     or ctx.should_stop()),
                 foreground_check=ctx.foreground,
+                hwnd_provider=lambda: ctx.hwnd,
                 log=self.log,
             )
 
@@ -611,7 +612,7 @@ class RoutePlayer:
                         (float(args["x"]), float(args["y"])))
                     if positioned else
                     safe_scroll(
-                        int(args["notches"]),
+                        int(args["notches"]), hwnd=ctx.hwnd,
                         stop_check=lambda: (
                             self._stop.is_set()
                             or self._manual_pause.is_set()
@@ -736,7 +737,7 @@ class RoutePlayer:
                 ok = self._input_with_focus_retry(
                     ctx, navigator,
                     lambda sx=step_x, sy=step_y: safe_move_mouse_relative(
-                        sx, sy, duration_s=0.0,
+                        sx, sy, duration_s=0.0, hwnd=ctx.hwnd,
                         stop_check=lambda: (
                             self._stop.is_set() or self._manual_pause.is_set()
                             or ctx.should_stop()),

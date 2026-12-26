@@ -10,6 +10,7 @@ from datetime import datetime
 import win32con
 import win32gui
 
+from config import background_enabled
 from daily import navigation as nav
 from daily.base import TaskResult
 from daily.context import DailyContext
@@ -197,7 +198,8 @@ class AutoWaterScheduler:
         '由公共启动状态机确认游戏，并且本轮最多主动交接一次正式游戏前台。'
         self._cycle_enter_game_at = datetime.now()
         tick = self._next_input_tick()
-        allow_foreground_activation()
+        if not background_enabled():
+            allow_foreground_activation()
         self._state("检查并启动游戏中…")
         self._audit("开始确认游戏状态；未启动时将自动启动")
         launcher = self._launcher_factory(tick)
@@ -231,7 +233,7 @@ class AutoWaterScheduler:
         self._audit(
             f"正式游戏窗口已确认 hwnd={hwnd} "
             f"launcher_handoff={bool(getattr(launcher, '_foreground_handoff_attempted', False))}")
-        if not bool(getattr(launcher, "_foreground_handoff_attempted", False)):
+        if not background_enabled() and not getattr(launcher, "_foreground_handoff_attempted", False):
             if self._can_activate_game(tick):
                 self._audit("游戏状态已确认，执行本轮唯一一次前台交接")
                 if not self._activate_game(hwnd):

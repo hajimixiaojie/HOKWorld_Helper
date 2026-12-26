@@ -8,7 +8,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-from winenv import find_game_hwnd, is_admin, is_foreground  # noqa: E402
+from winenv import find_game_hwnd, game_available, is_admin  # noqa: E402
 from capture_broker import subscribe_capture  # noqa: E402
 from gather.recognizer import GATHER_FAST_REGION, GATHER_REGION, GatherRecognizer  # noqa: E402
 from runtime_guard import dev_log, release_known_keys, safe_press_key  # noqa: E402
@@ -103,13 +103,13 @@ class GatherPicker:
             release_known_keys(self.log)
 
     def _press_f(self) -> bool:
-        return safe_press_key(VK_F, self._stopped, self._foreground, self.log, 0.05)
+        return safe_press_key(VK_F, self._stopped, self._foreground, self.log, 0.05, hwnd=self._hwnd)
 
     def _stopped(self) -> bool:
         return bool(self.stop_flag or self.paused)
 
     def _foreground(self) -> bool:
-        return bool(self._hwnd and is_foreground(self._hwnd))
+        return bool(self._hwnd and game_available(self._hwnd))
 
     def _decide(self, kind, fn):
         '上升沿决策(每个提示只调一次):重现免 OCR;其余读一次名字按白/黑名单判。'
@@ -135,7 +135,7 @@ class GatherPicker:
             self.log("⚠ 非管理员运行!按 F 会被提权游戏拦截(识别得到却采不到)→ 请以管理员重启本程序")
         self.log(f"自动采集已启动(图标识别即时按 F,只在新提示出现时读一次名字核对;"
                  f"碰撞名单 {len(self.rec.blacklist)} 条 / 白名单 {len(self.rec.whitelist)} 条;"
-                 "NPC/商店/对话不动;仅游戏前台;F12 急停)")
+                 "NPC/商店/对话不动;F12 急停)")
 
         prompt_active = False
         decided_press = False
@@ -155,15 +155,15 @@ class GatherPicker:
             with subscribe_capture(hwnd, "gather", [GATHER_FAST_REGION], self.IDLE_INTERVAL) as frames:
                 self.log("共享画面捕获已就绪(CaptureBroker,与剧情/月卡复用同一 GDI 帧)")
                 while not self.stop_flag:
-                    foreground = is_foreground(hwnd)
+                    foreground = game_available(hwnd)
                     if foreground != last_foreground:
                         previous = last_foreground
                         last_foreground = foreground
                         self.on_foreground(foreground)
                         if not foreground:
-                            self.log("⏸ 游戏不在最前台 → 已暂停")
+                            self.log("⏸ 游戏窗口不可用 → 已暂停")
                         elif previous is False:
-                            self.log("游戏已回到前台 → 自动继续")
+                            self.log("游戏窗口已恢复 → 自动继续")
                     if self.paused or not foreground:
                         frames.set_enabled(False)
                         prompt_active = False

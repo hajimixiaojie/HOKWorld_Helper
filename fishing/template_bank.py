@@ -180,6 +180,9 @@ class TemplateBank:
     def has(self, name: str) -> bool:
         return name in self._t
 
+    def template(self, name: str) -> np.ndarray:
+        return self._t[name].tpl
+
     def score(self, name: str, frame: np.ndarray, normalized: bool = False) -> float:
         '命名匹配:裁 ROI → 同款预处理 → 多尺度匹配,返回最佳分。'
         t = self._t[name]

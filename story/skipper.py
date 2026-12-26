@@ -9,7 +9,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-from winenv import find_game_hwnd, is_foreground  # noqa: E402
+from winenv import find_game_hwnd, game_available  # noqa: E402
 from capture_broker import subscribe_capture  # noqa: E402
 from daily import regions as DAILY_R  # noqa: E402
 from daily.recognizer import in_esc_menu, in_world_hud  # noqa: E402
@@ -280,7 +280,7 @@ class StorySkipper:
             release_known_keys(self.log)
 
     def _press_esc(self) -> bool:
-        return safe_press_key(self.VK_ESC, self._stopped, self._foreground, self.log, 0.05)
+        return safe_press_key(self.VK_ESC, self._stopped, self._foreground, self.log, 0.05, hwnd=self._hwnd)
 
     def _click_norm(self, hwnd, pt) -> bool:
         '点客户区归一化坐标:直接定位 + 立即点击(不走弧线/不抖动 → 无闪烁、不拖延)。'
@@ -290,7 +290,7 @@ class StorySkipper:
         return bool(self.stop_flag or self.paused)
 
     def _foreground(self) -> bool:
-        return bool(self._hwnd and is_foreground(self._hwnd))
+        return bool(self._hwnd and game_available(self._hwnd))
 
     def run(self, nudge: bool = False, monthly_card: bool = False) -> None:
 
@@ -343,15 +343,15 @@ class StorySkipper:
             with subscribe_capture(hwnd, "story", base_rois, self.TICK_IDLE) as frames:
                 self.log("实时检测已就绪")
                 while not self.stop_flag:
-                    foreground = is_foreground(hwnd)
+                    foreground = game_available(hwnd)
                     if foreground != last_foreground:
                         previous = last_foreground
                         last_foreground = foreground
                         self.on_foreground(foreground)
                         if not foreground:
-                            self.log("⏸ 游戏不在最前台 → 已暂停")
+                            self.log("⏸ 游戏窗口不可用 → 已暂停")
                         elif previous is False:
-                            self.log("游戏已回到前台 → 自动继续")
+                            self.log("游戏窗口已恢复 → 自动继续")
                     if self.paused or not foreground:
                         frames.set_enabled(False)
 

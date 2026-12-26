@@ -9,6 +9,7 @@ from runtime_guard import atomic_write_json, dev_log
 
 DEFAULTS = {
     "monthly_card_enabled": True,
+    "background_control": False,
     "game_path": "",
     "daily_auto_launch_game": True,
     "close_script_when_game_exits": False,
@@ -70,3 +71,7 @@ class Config:
 
 
 cfg = Config()
+
+
+def background_enabled() -> bool:
+    return cfg.get("background_control") is True

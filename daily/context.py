@@ -6,10 +6,11 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 
-from winenv import find_game_hwnd, is_foreground
+from winenv import find_game_hwnd, game_available, is_foreground
 from capture import GameCapture
 from runtime_guard import (dev_log, input_allowed, release_known_keys, safe_click_norm,
-                           safe_drag_norm, safe_hold_key, safe_press_key, safe_scroll_norm)
+                           safe_drag_norm, safe_hold_key, safe_mouse_button, safe_move_mouse_relative,
+                           safe_press_key, safe_scroll_norm)
 
 
 VK = {
@@ -172,13 +173,13 @@ class DailyContext:
         '首次发现失焦时释放输入并记录，不主动抢回游戏。'
         if self._set_foreground_paused(True):
             release_known_keys(self.log)
-            self.log("游戏已离开前台，自动暂停当前步骤；切回后继续")
+            self.log("游戏窗口不可用，自动暂停当前步骤；恢复窗口后继续")
             dev_log("[daily] 运行中失去游戏前台，逻辑时钟已冻结")
 
     def _note_foreground_restored(self) -> None:
         '结束本次失焦暂停。'
         if self._set_foreground_paused(False):
-            self.log("游戏已回到前台，从当前步骤继续")
+            self.log("游戏窗口已恢复，从当前步骤继续")
             dev_log("[daily] 游戏前台恢复，逻辑时钟继续")
 
     def _clock(self) -> float:
@@ -213,14 +214,14 @@ class DailyContext:
         )
 
     def foreground(self) -> bool:
-        '判断游戏是否在前台，并修正最小化交接期间缓存的旧句柄。'
+        '按窗口模式检查可用性，并修正启动交接期间缓存的旧句柄。'
         with self._hwnd_lock:
             current = self._hwnd
-        if current and is_foreground(current):
+        if current and game_available(current):
             return True
 
         candidate = find_game_hwnd(prefer_foreground=True)
-        if not candidate or not is_foreground(candidate):
+        if not candidate or not game_available(candidate):
             return False
         if candidate != current:
             with self._hwnd_lock:
@@ -242,7 +243,7 @@ class DailyContext:
         return True
 
     def wait_foreground(self, timeout: float | None = 30.0) -> bool:
-        '等待游戏真正取得前台。'
+        '等待游戏窗口可用。'
         end = None if timeout is None else time.monotonic() + max(0.0, timeout)
         while end is None or time.monotonic() < end:
             if self.should_stop():
@@ -274,7 +275,7 @@ class DailyContext:
 
 
     def grab(self):
-        '只在游戏前台抓帧；失焦时冻结当前步骤并等待用户切回。'
+        '窗口不可用时冻结当前步骤。'
         if not self.wait_foreground(timeout=None):
             return None
         with self._hwnd_lock:
@@ -297,7 +298,7 @@ class DailyContext:
 
 
     def click(self, pt) -> bool:
-        '点归一化坐标(仅前台+未停止时;不走弧线直接点)。'
+        '点击游戏客户区归一化坐标。'
         if pt is None:
             return False
         while True:
@@ -338,7 +339,7 @@ class DailyContext:
         duration = max(0.0, float(hold_s))
         if duration <= 0.10:
             while self.wait_foreground(timeout=None):
-                if safe_press_key(vk, self._stopped, self.foreground, self.log, duration):
+                if safe_press_key(vk, self._stopped, self.foreground, self.log, duration, hwnd=self.hwnd):
                     return True
                 if self.should_stop() or not input_allowed():
                     return False
@@ -352,7 +353,7 @@ class DailyContext:
         remaining = duration
         while remaining > 0.0 and self.wait_foreground(timeout=None):
             segment_started = time.monotonic()
-            with safe_hold_key(vk, self._stopped, self.foreground, self.log) as held:
+            with safe_hold_key(vk, self._stopped, self.foreground, self.log, hwnd=self.hwnd) as held:
                 if not held:
                     if self.should_stop() or not input_allowed():
                         return False
@@ -383,7 +384,7 @@ class DailyContext:
         if not self.wait_foreground(timeout=None):
             yield False
             return
-        with safe_hold_key(vk, self._stopped, self.foreground, self.log) as held:
+        with safe_hold_key(vk, self._stopped, self.foreground, self.log, hwnd=self.hwnd) as held:
             yield held
 
     def walk(self, key: str = "w", seconds: float = 1.2) -> bool:
@@ -400,19 +401,10 @@ class DailyContext:
         hwnd = self._action_hwnd()
         if not hwnd or not input_allowed() or self._stopped():
             return False
-        import win32api
-        import win32con
         try:
-            from winenv import client_rect_on_screen
-            x, y, w, h = client_rect_on_screen(hwnd)
-            if w <= 0 or h <= 0:
+            if not safe_mouse_button("middle", self._stopped, self.foreground, self.log,
+                                     0.15, hwnd, (0.5, 0.5)):
                 return False
-            win32api.SetCursorPos((int(x + w * 0.5), int(y + h * 0.5)))
-            win32api.mouse_event(win32con.MOUSEEVENTF_MIDDLEDOWN, 0, 0, 0, 0)
-            try:
-                time.sleep(0.15)
-            finally:
-                win32api.mouse_event(win32con.MOUSEEVENTF_MIDDLEUP, 0, 0, 0, 0)
             self.sleep(1.6)
 
             return True
@@ -432,8 +424,6 @@ class DailyContext:
         '转视角:注入鼠标相对移动(负 dx=左转,负 dy=向上看),分步小幅更像人手。'
         if not self.wait_foreground(timeout=None) or not input_allowed() or self._stopped():
             return False
-        import win32api
-        import win32con
         try:
             step_x = int(dx_px / max(1, steps))
             step_y = int(dy_px / max(1, steps))
@@ -446,7 +436,9 @@ class DailyContext:
                     return False
                 mx = dx_px - moved_x if i == steps - 1 else step_x
                 my = dy_px - moved_y if i == steps - 1 else step_y
-                win32api.mouse_event(win32con.MOUSEEVENTF_MOVE, mx, my, 0, 0)
+                if not safe_move_mouse_relative(mx, my, hwnd=self.hwnd, stop_check=self._stopped,
+                                                foreground_check=self.foreground, log=self.log):
+                    return False
                 moved_x += mx
                 moved_y += my
                 time.sleep(0.02)

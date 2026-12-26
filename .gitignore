@@ -12,6 +12,10 @@ sessions/
 logs/
 *.log
 
+# 本地发行包和构建产物
+/dist/
+/build/
+
 # OCR 模型缓存(随 pip 安装,不入库)
 *.onnx
 .cache/
