@@ -21,7 +21,7 @@ from runtime_guard import dev_log, registry, release_known_keys
 
 from .shared import (
     ScrollInterface, _LatestStatusBatcher, _minimize_for_task,
-    _resume_realtime_for, _suspend_realtime_for,
+    _resume_realtime_for, _suspend_realtime_for, loop_count_spin,
 )
 
 class FishingInterface(ScrollInterface):
@@ -56,11 +56,9 @@ class FishingInterface(ScrollInterface):
         self.card.addWidget(self.start_btn)
         self.card.addWidget(self.stop_btn)
 
-        self.count_spin = SpinBox()
-        self.count_spin.setRange(0, 9999)
-        self.count_spin.setValue(0)
+        self.count_spin = loop_count_spin(self, 9999)
         self.count_spin.setFixedWidth(150)
-        self.card.addGroup(FIF.SYNC, "循环次数", "设置需要完成的次数", self.count_spin)
+        self.card.addGroup(FIF.SYNC, "循环次数", "设置目标条数，0 表示无限", self.count_spin)
         self.exit_switch = SwitchButton()
         self.card.addGroup(FIF.POWER_BUTTON, "完成后退出", "结束后退出钓鱼界面", self.exit_switch)
         root.addWidget(self.card)
@@ -304,6 +302,8 @@ class FishingInterface(ScrollInterface):
         interface.message.connect(self._append_route)
         interface.selectionChanged.connect(self.route_card.select_route)
         self.route_card.selectionChanged.connect(interface.select_route)
+        self.route_card.loop_spin.valueChanged.connect(interface.card.loop_spin.setValue)
+        interface.card.loop_spin.valueChanged.connect(self.route_card.loop_spin.setValue)
         self.route_card.refresh_routes(
             select=interface.selected_name(), announce=False)
 

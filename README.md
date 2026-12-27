@@ -1,10 +1,16 @@
-# HOKWorld Helper · v0.5.0
+# HOKWorld Helper · v0.5.1
 
 《王者荣耀世界》Windows 视觉辅助工具。本分支基于 [Peiyu Yuan / yueanipy 的 HOKWorld](https://github.com/yueanipy/HOKWorld) v0.4.2，主要改进了自动钓鱼和窗口切换时的行为。
 
 只看游戏画面，只发送正常键鼠输入。不读取游戏内存，不注入，不改封包，也不修改游戏内容。
 
 > **推荐前台运行。** 实测客户端失焦后，画面仍会更新，但两种后台点击都未能抛竿。后台控制默认关闭，不保证无人值守。第三方自动化可能违反游戏规则并导致封号，请先了解使用风险。
+
+## v0.5.1 更新
+
+- 自动钓鱼和自定义路线的循环次数默认显示「无限」。输入正数可指定条数或轮数，输入 0 可恢复无限循环，按 F12 停止。
+- 两个路线入口共用循环次数。升级后保留已保存的次数；每日钓鱼仍为 3 条。
+- 改进溜鱼方向按键和快速连点识别，普通结算画面确认后自动跳过。
 
 ## v0.5.0 更新
 
@@ -14,8 +20,8 @@
 
 ## 下载与升级
 
-1. 在[本分支的发行页](https://github.com/hajimixiaojie/HOKWorld_Helper/releases)选择 Windows x64 便携版 `HOKWorld_Helper-0.5.0-windows-x64.zip` 和同名 `.sha256` 文件。GitHub 自动生成的 Source code 是源码，不含可执行程序。
-2. 用 PowerShell 执行 `Get-FileHash .\HOKWorld_Helper-0.5.0-windows-x64.zip -Algorithm SHA256`，对照 `.sha256` 文件中的校验值。
+1. 在[本分支的发行页](https://github.com/hajimixiaojie/HOKWorld_Helper/releases)选择 Windows x64 便携版 `HOKWorld_Helper-0.5.1-windows-x64.zip` 和同名 `.sha256` 文件。GitHub 自动生成的 Source code 是源码，不含可执行程序。
+2. 用 PowerShell 执行 `Get-FileHash .\HOKWorld_Helper-0.5.1-windows-x64.zip -Algorithm SHA256`，对照 `.sha256` 文件中的校验值。
 3. 完整解压到可写目录，保留 `_internal` 文件夹，运行 `HOKWorld.exe`。便携版无需另装 Python。
 4. 升级前退出旧版并备份 `data`。将新版解压到新目录，按需迁移配置、名单和自定义路线，不要复制旧的 `_internal`、日志或调试截图。
 
@@ -41,7 +47,7 @@
 
 角色先站到可以钓鱼的位置，确认落点在水面上，持竿后再设置次数并开始。已抛竿时也可启动，脚本会接管等待咬钩。若游戏提示落点无效，请调整镜头或站位后重试。
 
-程序会处理抛竿、等待上钩、拉杆、溜鱼、结算和续钓。达到目标数量、等级上限或连续多次无法抛竿时，会停止任务并给出结果。建议先试钓 1 条。
+循环次数默认为「无限」（输入 0），可按 F12 停止。输入正数后，钓到指定条数就会停止。达到等级上限或连续多次无法抛竿时，程序仍会停止任务并给出结果。建议先试钓 1 条。
 
 <img width="2661" height="1615" alt="自动钓鱼界面" src="https://github.com/user-attachments/assets/0066e26a-b099-4a0b-8770-2e051ff32af9" />
 
@@ -81,6 +87,8 @@
 ### 自定义路线
 
 可以录制并保存自己的键鼠路线，也可以直接编辑路线文件。支持起始传送点、路线检查点和失焦暂停。录制与回放时尽量保持分辨率和帧率一致，长路线可分段录制以减少累积偏差。
+
+独立任务页和路线页共用循环次数，默认为「无限」（输入 0）。输入正数可限定整条路线的执行轮数，设置会自动保存。按 F12 可停止回放。
 
 ## 使用说明
 

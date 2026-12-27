@@ -32,6 +32,20 @@ class FishingRecoveryTests(unittest.TestCase):
                 self.assertEqual(len(h.clicks()), 1)
                 self.assertFalse(any('抛竿(目标' in log for log in h.logs))
 
+    def test_zero_count_recasts_until_stopped(self):
+        cycle = [self.ready] * 2 + [self.wait] * 2 + [self.hook] * 2 + [self.reward] + [self.ready] * 2
+
+        def stop_after_two(h):
+            if h.bot.caught == 2:
+                h.bot.stop()
+
+        h = FlowHarness(cycle * 3, count=0, sleep_hook=stop_after_two).run()
+        self.assertEqual(h.counts, [1, 2])
+        self.assertTrue(h.bot.stop_flag)
+        self.assertEqual(len(h.clicks()), 4)
+        self.assertTrue(any('无限' in text for text in h.logs))
+        self.assertFalse(any('/0' in text for text in h.logs))
+
     def test_rejected_click_does_not_advance_phase_or_count(self):
         with mock.patch.object(FishingBot, '_click', side_effect=[False, True, False, True]) as click:
             h = FlowHarness([self.ready] * 4 + [self.wait] * 2 + [self.hook] * 4 + [self.reward]).run()

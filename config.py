@@ -21,7 +21,7 @@ DEFAULTS = {
     "combat_profile_file": "",
     "route_script_file": "",
     "route_coordinate_correction": True,
-    "route_loop_count": 1,
+    "route_loop_count": 0,
     "route_seed_initialized": False,
 }
 

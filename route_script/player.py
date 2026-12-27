@@ -6,6 +6,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from itertools import count
 from math import ceil
 from typing import Any, Callable
 
@@ -79,14 +80,15 @@ class RoutePlayer:
     '执行一条不可变路线；UI只通过回调获取低频状态。'
 
     def __init__(
-            self, route: RouteScript, *, loop_count: int = 1,
+            self, route: RouteScript, *, loop_count: int = 0,
             coordinate_correction: bool | None = None,
             log: Log = print, on_state: StateCallback | None = None,
             on_progress: ProgressCallback | None = None,
             store: RouteStore | None = None) -> None:
         route.validate()
         self.route = route
-        self.loop_count = max(1, min(999, int(loop_count)))
+        loop_count = int(loop_count)
+        self.loop_count = min(999, loop_count) if loop_count >= 0 else 1
         self.coordinate_correction = (
             route.metadata.coordinate_correction
             if coordinate_correction is None else bool(coordinate_correction))
@@ -230,7 +232,8 @@ class RoutePlayer:
             )
 
             total = len(self.route.events) * self.loop_count
-            for loop_index in range(self.loop_count):
+            loops = range(self.loop_count) if self.loop_count else count()
+            for loop_index in loops:
                 if self._stop.is_set() or ctx.should_stop():
                     return RouteRunResult(
                         False, "stopped", completed,
@@ -356,7 +359,13 @@ class RoutePlayer:
                     return RouteRunResult(
                         False, self._runtime_reason(ctx), completed,
                         skipped_coordinates)
-                if loop_index + 1 < self.loop_count:
+                if self.loop_count == 0:
+                    self.log(f"路线第 {loop_index + 1} 轮完成，继续无限循环")
+                    # 防止只有瞬时动作的路线空转刷屏。
+                    elapsed = ctx.logical_time() - self._timeline_start
+                    if elapsed < 0.1:
+                        self._stop.wait(0.1 - elapsed)
+                elif loop_index + 1 < self.loop_count:
                     self.log(f"路线第 {loop_index + 1}/{self.loop_count} 轮完成")
 
             self.on_state("路线完成")

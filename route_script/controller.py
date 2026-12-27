@@ -7,7 +7,7 @@ from functools import cmp_to_key
 from pathlib import Path
 
 from PySide6.QtCore import QCollator, QLocale, Qt, Signal
-from qfluentwidgets import MessageBox
+from qfluentwidgets import MessageBox, SpinBox
 
 from config import cfg
 
@@ -18,6 +18,15 @@ from app_ui.route_script import (
     RouteScriptCardView,
     RouteScriptInterfaceView,
 )
+
+
+def _bind_loop_count(spin: SpinBox) -> None:
+    def save(value: int) -> None:
+        if value != cfg.get("route_loop_count"):
+            cfg.set("route_loop_count", value)
+
+    spin.setValue(int(cfg.get("route_loop_count") or 0))
+    spin.valueChanged.connect(save)
 
 
 class _ValidatedRouteNameDialog(RouteNameDialog):
@@ -53,7 +62,7 @@ class RouteScriptCard(RouteScriptCardView):
         self._initialize_seed_once()
         self.teleport_combo.set_search_items(
             ("", *self._load_teleport_names()))
-        self.loop_spin.setValue(max(1, int(cfg.get("route_loop_count") or 1)))
+        _bind_loop_count(self.loop_spin)
         self.coordinate_switch.setChecked(
             bool(cfg.get("route_coordinate_correction")))
 
@@ -68,8 +77,6 @@ class RouteScriptCard(RouteScriptCardView):
         self.delete_btn.clicked.connect(self._delete_selected)
         self.folder_btn.clicked.connect(self._open_folder)
         self.route_combo.currentTextChanged.connect(self._on_selection_changed)
-        self.loop_spin.valueChanged.connect(
-            lambda value: cfg.set("route_loop_count", int(value)))
         self.coordinate_switch.checkedChanged.connect(
             lambda value: cfg.set("route_coordinate_correction", bool(value)))
         self.refresh_routes(announce=False)
@@ -426,14 +433,12 @@ class RouteQuickRunCard(RouteQuickRunCardView):
         self.store = store or RouteStore()
         self._mode = "idle"
         self._invalid_routes: dict[str, str] = {}
-        self.loop_spin.setValue(max(1, int(cfg.get("route_loop_count") or 1)))
+        _bind_loop_count(self.loop_spin)
 
         self.play_btn.clicked.connect(self._request_play)
         self.stop_btn.clicked.connect(self._request_stop)
         self.refresh_btn.clicked.connect(self._request_refresh)
         self.route_combo.currentTextChanged.connect(self._on_selection_changed)
-        self.loop_spin.valueChanged.connect(
-            lambda value: cfg.set("route_loop_count", int(value)))
         self.refresh_routes()
 
     @property

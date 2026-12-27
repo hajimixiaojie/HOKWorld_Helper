@@ -6,7 +6,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QVBoxLayout, QWidget
-from qfluentwidgets import SingleDirectionScrollArea
+from qfluentwidgets import SingleDirectionScrollArea, SpinBox
 
 from config import background_enabled
 from winenv import (
@@ -16,6 +16,14 @@ from winenv import (
 from runtime_guard import dev_log
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
+
+
+def loop_count_spin(parent: QWidget, maximum: int = 999) -> SpinBox:
+    spin = SpinBox(parent)
+    spin.setRange(0, maximum)
+    spin.setSpecialValueText("无限")
+    return spin
+
 
 class _LatestStatusBatcher:
     '合并高频状态消息，只在 GUI 线程定时显示最新一条。'

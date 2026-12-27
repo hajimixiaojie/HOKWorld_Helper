@@ -405,14 +405,15 @@ class FishingBot:
         return False
 
 
-    def run(self, count: int = 10, exit_after: bool = False,
+    def run(self, count: int = 0, exit_after: bool = False,
             startup_delay_s: float = 3.0) -> None:
 
         if self.stop_flag:
             return
         self.caught = 0
-        if count <= 0:
+        if count < 0:
             count = 1
+        target = str(count) if count else "无限"
         hwnd = find_game_hwnd()
         if not hwnd:
             self.log("未找到游戏窗口『王者荣耀世界』,请先运行游戏")
@@ -426,7 +427,7 @@ class FishingBot:
             self._dbgdir = sessions_dir() / "_debug" / f"run_{time.strftime('%H%M%S')}"
             self._dbgdir.mkdir(parents=True, exist_ok=True)
             self.log(f"调试抓帧 → sessions/_debug/{self._dbgdir.name}")
-        self.log(f"开始钓鱼,目标 {count} 条")
+        self.log(f"开始钓鱼，目标 {count} 条" if count else "开始钓鱼，无限循环")
         if background_enabled():
             self.log("钓鱼：游戏在前台时使用真实键鼠，切走后只投递窗口消息，请勿最小化")
         startup_delay_s = max(0.0, float(startup_delay_s))
@@ -444,7 +445,6 @@ class FishingBot:
         FIGHT_TIMEOUT_S = 15.0
         DISC_GRACE_S = 0.30
         RECORD_EPISODE_MAX_PRESSES = 1
-        RECORD_TOTAL_MAX_PRESSES = max(6, count * 3)
 
         t_start = self._clock()
         phase = "READY"
@@ -482,7 +482,7 @@ class FishingBot:
         self._last_cast_error = None
         with GameCapture(hwnd) as sct:
           try:
-            while not self.stop_flag and (self.caught < count or settle_clicks_left > 0):
+            while not self.stop_flag and (count == 0 or self.caught < count or settle_clicks_left > 0):
                 if not self._foreground_ok(hwnd):
                     break
                 frame = self._grab(sct, hwnd)
@@ -544,8 +544,10 @@ class FishingBot:
                     if not record_episode:
                         record_episode = True
                         record_episode_presses = 0
+                    # 无限模式按实际进度增加按键额度，避免卡在同一画面时无限按 F。
+                    record_press_limit = max(6, (count or self.caught + 1) * 3)
                     if (record_episode_presses < RECORD_EPISODE_MAX_PRESSES
-                            and record_total_presses < RECORD_TOTAL_MAX_PRESSES):
+                            and record_total_presses < record_press_limit):
                         self._delay_action()
                         if self._press_f():
                             record_episode_presses += 1
@@ -555,7 +557,7 @@ class FishingBot:
                         counted = True
                         self.caught += 1
                         self.on_count(self.caught)
-                        self.log(f"✓ 钓到记录鱼! 已钓 {self.caught}/{count}")
+                        self.log(f"✓ 钓到记录鱼! 已钓 {self.caught}/{target}")
                         pulled = False
                         last_progress = now
                     if phase in ("FIGHTING", "SETTLEMENT"):
@@ -630,7 +632,7 @@ class FishingBot:
                                 cast_sample = (cv2.resize(normalize(check), (96, 54))
                                                if self._rod_input != "前台" else None)
                                 dev_log(f"[钓鱼] 抛竿请求 input={self._rod_input} attempt={consec_cast_fail + 1}")
-                                self.log(f"抛竿(目标 {self.caught + 1}/{count}) · {self._rod_input}")
+                                self.log(f"抛竿(目标 {self.caught + 1}/{target}) · {self._rod_input}")
                                 t_now = self._clock()
                                 last_cast = t_now
                                 cast_at = t_now
@@ -763,7 +765,7 @@ class FishingBot:
                             counted = True
                             self.caught += 1
                             self.on_count(self.caught)
-                            self.log(f"✓ 钓到! 已钓 {self.caught}/{count}")
+                            self.log(f"✓ 钓到! 已钓 {self.caught}/{target}")
                         pulled = False
                         phase = "SETTLEMENT"
                         settle_streak = 0
@@ -809,7 +811,7 @@ class FishingBot:
                             self._sleep(self.SETTLEMENT_CLICK_GAP_S)
                             continue
                         settle_clicks_left = 0
-                        if self.caught >= count:
+                        if count > 0 and self.caught >= count:
                             break
                     if state in ("FISHING_READY", "WAITING_FOR_BITE"):
                         settle_streak += 1
@@ -833,12 +835,12 @@ class FishingBot:
         mins = dt / 60.0
         rate = (self.caught / mins) if mins > 0 else 0.0
         if stop_reason:
-            dev_log(f"钓鱼停止: {stop_reason} phase={phase} caught={self.caught}/{count}")
+            dev_log(f"钓鱼停止: {stop_reason} phase={phase} caught={self.caught}/{target}")
         result = f"{stop_reason} · " if stop_reason else ""
         self.log(f"{result}钓鱼结束,共钓到 {self.caught} 条 · 抛竿 {cast_count} 次 · "
                  f"用时 {int(dt // 60)}分{int(dt % 60)}秒 · 约 {rate:.1f} 条/分")
 
 
 if __name__ == "__main__":
-    n = int(sys.argv[1]) if len(sys.argv) > 1 else 3
+    n = int(sys.argv[1]) if len(sys.argv) > 1 else 0
     FishingBot().run(n)

@@ -24,11 +24,12 @@ from qfluentwidgets import (
     PrimaryPushButton,
     PushButton,
     SingleDirectionScrollArea,
-    SpinBox,
     SubtitleLabel,
     SwitchButton,
     ToolButton,
 )
+
+from .shared import loop_count_spin
 
 
 class _ToggleDropMenuMixin:
@@ -241,10 +242,9 @@ class RouteScriptCardView(ExpandGroupSettingCard):
         record_layout.addWidget(self.record_btn)
         self.addGroup(FIF.VIDEO, "路线录制", "按Alt+F10开始录制", record_host)
 
-        self.loop_spin = SpinBox(self)
-        self.loop_spin.setRange(1, 999)
+        self.loop_spin = loop_count_spin(self)
         self.loop_spin.setMinimumWidth(160)
-        self.addGroup(FIF.SYNC, "循环次数", "整条路线重复执行次数", self.loop_spin)
+        self.addGroup(FIF.SYNC, "循环次数", "整条路线的执行次数，0 表示无限", self.loop_spin)
 
         self.coordinate_switch = SwitchButton(self)
         self.addGroup(
@@ -286,10 +286,9 @@ class RouteQuickRunCardView(ExpandGroupSettingCard):
         selector_layout.addWidget(self.refresh_btn)
         self.addGroup(FIF.DOCUMENT, "路线", "选择要执行的路线", selector_host)
 
-        self.loop_spin = SpinBox(self)
-        self.loop_spin.setRange(1, 999)
+        self.loop_spin = loop_count_spin(self)
         self.loop_spin.setMinimumWidth(160)
-        self.addGroup(FIF.SYNC, "循环次数", "整条路线重复执行次数", self.loop_spin)
+        self.addGroup(FIF.SYNC, "循环次数", "整条路线的执行次数，0 表示无限", self.loop_spin)
 
 
 class RouteScriptInterfaceView(QWidget):

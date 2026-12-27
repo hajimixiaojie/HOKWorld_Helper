@@ -21,7 +21,7 @@ class RoutePlaybackWorker(QThread):
     sig_done = Signal(object)
 
     def __init__(
-            self, route: RouteScript, *, loop_count: int = 1,
+            self, route: RouteScript, *, loop_count: int = 0,
             coordinate_correction: bool | None = None) -> None:
         super().__init__()
         self._route = route
