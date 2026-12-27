@@ -201,7 +201,7 @@ class BackgroundTests(unittest.TestCase):
         h, w = exp.shape[:2]
         reward[520:520+h, 10:10+w] = exp
         before = [ready, ready, wait, wait, hook, hook, reward, ready, ready]
-        after = [wait, hook, hook, reward]
+        after = [wait, hook, hook, reward, ready]
         clock = 0.0
         waits = 0
         self.focus.return_value = 1

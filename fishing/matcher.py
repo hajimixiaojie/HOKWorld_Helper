@@ -80,6 +80,8 @@ ROI_FBAG = (0.70, 0.83, 0.99, 0.96)
 ROI_QTE = (0.20, 0.06, 0.84, 0.50)
 ROI_DISC = (0.14, 0.10, 0.90, 0.82)
 _QTE_LS = (40, 48)
+_CAP_GLYPH = np.s_[7:-7, 6:-6]  # Exclude the keycap rim in both normalized masks.
+_CAP_SIZE = 23  # Keycap width/height at the text template's scale.
 
 CLICK_POINT = (0.568, 0.574)
 # 1920 × 1080 样本右下角圆形抛竿/拉杆按钮中心，避开上方标签。
@@ -87,28 +89,13 @@ ROD_BUTTON_POINT = (1807 / 1920, 934 / 1080)
 
 
 
-def _locate_cap(sub: np.ndarray):
-    '在区域内定位 QTE 方向键帽(亮白的近方形填充块)。'
-    g = cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY)
-    _, bw = cv2.threshold(g, 165, 255, cv2.THRESH_BINARY)
-    nl, _lab, st, _ce = cv2.connectedComponentsWithStats(bw, 8)
-    best = None
-    for i in range(1, nl):
-        a = st[i, cv2.CC_STAT_AREA]
-        ww = st[i, cv2.CC_STAT_WIDTH]
-        hh = st[i, cv2.CC_STAT_HEIGHT]
-        fill = a / (ww * hh + 1)
-        ar = ww / max(hh, 1)
-        if 150 < a < 2600 and 0.6 < ar < 1.7 and fill > 0.55 and 14 < hh < 60:
-            if best is None or a > best[0]:
-                best = (a, st[i, cv2.CC_STAT_LEFT], st[i, cv2.CC_STAT_TOP], ww, hh)
-    return None if best is None else best[1:]
-
-
-def _letter_mask(cap_gray: np.ndarray) -> np.ndarray:
-    '键帽灰度图 → 字形二值掩膜(暗字=255),归一化大小。'
-    _, m = cv2.threshold(cap_gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-    return cv2.resize(m, _QTE_LS)
+def _cap_candidates(gray: np.ndarray) -> np.ndarray:
+    _, bw = cv2.threshold(gray, 135, 255, cv2.THRESH_BINARY)
+    stats = cv2.connectedComponentsWithStats(bw, 8)[2][1:]
+    w, h, area = stats[:, 2:].T
+    keep = ((area > 150) & (area < 2600) & (area > 0.55 * w * h)
+            & (w >= 0.7 * h) & (w <= 1.35 * h) & (h >= 15) & (h < 60))
+    return stats[keep, :4]
 
 
 def _iou(a: np.ndarray, b: np.ndarray) -> float:
@@ -170,7 +157,7 @@ class FishingRecognizer:
             if mp.exists():
                 m = cv2.imread(str(mp), cv2.IMREAD_GRAYSCALE)
                 if m is not None:
-                    self._letmask[k] = m
+                    self._letmask[k] = m[_CAP_GLYPH]
 
         rp = TPL / "qte_text.png"
         self._rapid_tpl = pp_gray(cv2.imread(str(rp))) if rp.exists() else None
@@ -219,7 +206,7 @@ class FishingRecognizer:
         txt = self._ocr_text(sub)
         return ("鱼" in txt) or bool(_QTY_RE.search(txt))
 
-    def is_success(self, frame: np.ndarray) -> bool:
+    def is_success(self, frame: np.ndarray, *, allow_ocr: bool = True) -> bool:
         '成功=奖励区出现渔获:先走 success_exp 模板;模板不命中且接近时才用左侧 ROI OCR 补充。'
         if not self.ready:
             return False
@@ -227,7 +214,7 @@ class FishingRecognizer:
         score = self.bank.score("success_exp", f, normalized=True)
         if score >= self.SUCCESS_TH:
             return True
-        if score < self.SUCCESS_OCR_GATE:
+        if not allow_ocr or score < self.SUCCESS_OCR_GATE:
             return False
         return self._success_ocr(f)
 
@@ -364,34 +351,32 @@ class FishingRecognizer:
         '特殊收线提示识别,返回 (key, rapid):rapid 仅方向字形与"快速连点"文本同时确认才为 True。'
         if not self._letmask:
             return (None, False)
-        f = self.bank.norm(frame)
-        sub = _crop(f, ROI_QTE)
-        cap = _locate_cap(sub)
-        if cap is None:
-            return (None, False)
-        l, t, ww, hh = cap
-        m = _letter_mask(cv2.cvtColor(sub[t:t + hh, l:l + ww], cv2.COLOR_BGR2GRAY))
-        scored = sorted(((_iou(m, mask), k) for k, mask in self._letmask.items()), reverse=True)
-        best_iou, best_k = scored[0]
-        second = scored[1][0] if len(scored) > 1 else 0.0
-        key = best_k if (best_iou >= self.QTE_IOU_TH and best_iou - second >= self.QTE_IOU_MARGIN) else None
-        if key is None:
-            return (None, False)
-        return (key, bool(self._rapid_near_cap(sub, l, t, ww, hh)))
+        gray = pp_gray(_crop(self.bank.norm(frame), ROI_QTE))
+        confirmed = None
+        for x, y, w, h in _cap_candidates(gray):
+            glyph = cv2.resize(gray[y:y + h, x:x + w], _QTE_LS)[_CAP_GLYPH]
+            _, mask = cv2.threshold(glyph, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+            scores = sorted(((_iou(mask, ref), k) for k, ref in self._letmask.items()), reverse=True)
+            best, key = scores[0]
+            second = scores[1][0] if len(scores) > 1 else 0.0
+            if best < self.QTE_IOU_TH or best - second < self.QTE_IOU_MARGIN:
+                continue
+            if not self._rapid_near_cap(gray, x, y, w, h):
+                continue
+            if confirmed is not None and confirmed != key:
+                return (None, False)
+            confirmed = key
+        return (confirmed, confirmed is not None)
 
-    def _rapid_near_cap(self, sub: np.ndarray, l: int, t: int, ww: int, hh: int) -> bool:
-        '键帽同高带(左右两侧)是否有"快速连点"字样。'
+    def _rapid_near_cap(self, gray: np.ndarray, x: int, y: int, w: int, h: int) -> bool:
         if self._rapid_tpl is None:
             return False
-        h, w = sub.shape[:2]
-        x0 = max(0, l - int(7 * hh))
-        x1 = min(w, l + ww + int(7 * hh))
-        y0 = max(0, t - int(0.6 * hh))
-        y1 = min(h, t + int(2.4 * hh))
-        if x1 - x0 < 12 or y1 - y0 < 8:
-            return False
-        region = cv2.cvtColor(sub[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
-        return match_scales(region, self._rapid_tpl, (0.85, 0.95, 1.0, 1.05, 1.15)) >= self.RAPID_TH
+        scale = (w + h) / (2 * _CAP_SIZE)
+        band = gray[max(0, y - h // 2):y + h + h // 2]
+        span = round(5.5 * _CAP_SIZE * scale)
+        sides = (band[:, max(0, x - span):x], band[:, x + w:x + w + span])
+        scales = tuple(scale * s for s in (0.92, 0.96, 1.0, 1.04, 1.08))
+        return any(match_scales(side, self._rapid_tpl, scales) >= self.RAPID_TH for side in sides)
 
     def qte_key(self, frame: np.ndarray) -> str | None:
         '仅返回方向字形与"快速连点"文本双确认的连点方向(兼容旧调用)。'

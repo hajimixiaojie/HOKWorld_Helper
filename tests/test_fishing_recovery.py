@@ -57,6 +57,34 @@ class FishingRecoveryTests(unittest.TestCase):
             h = FlowHarness(prefix + [gap, self.hook, self.reward]).run()
             self.assertEqual(len(h.clicks()), 1)
 
+    def test_confirmed_qte_skips_settlement_checks_until_first_miss(self):
+        frame = np.full_like(self.wait, 45)
+        frames = [self.wait, self.hook, self.hook] + [frame] * 4 + [self.reward]
+        with mock.patch.object(FishingRecognizer, 'qte_disc', side_effect=['W', 'W', 'S', None, None]), \
+             mock.patch.object(FishingRecognizer, 'qte_prompt', side_effect=[('D', True), ('A', False)]), \
+             mock.patch.object(FishingRecognizer, 'is_record_screen', return_value=False) as record, \
+             mock.patch.object(FishingRecognizer, 'is_success', side_effect=lambda f: f is self.reward) as success:
+            h = FlowHarness(frames).run()
+        self.assertEqual([a[1] for a in h.keys()], ['W', 'S', 'D'])
+        # The harness advances time only for explicit sleeps, not key holds or recognition.
+        self.assertLessEqual(h.keys()[-1][-1] - h.keys()[0][-1], 0.031)
+        self.assertEqual(record.call_count, 1)
+        self.assertEqual(success.call_count, 1)
+        self.assertEqual(h.counts, [1])
+
+    def test_qte_with_fading_hook_banner_does_not_retry_hook(self):
+        frame = np.full_like(self.wait, 45)
+        for name, x, y in [('hook_banner', 850, 310), ('qte_disc_D', 700, 490)]:
+            icon = cv2.imread(str(TPL / f'{name}.png'))
+            height, width = icon.shape[:2]
+            frame[y:y + height, x:x + width] = icon
+        cv2.circle(frame, (720, 510), 56, (240, 240, 240), 4)
+        self.assertEqual(FishingRecognizer().classify(frame)[0], 'HOOK_PROMPT')
+        h = FlowHarness([self.wait, self.hook, self.hook, frame, self.reward]).run()
+        self.assertEqual([a[1] for a in h.keys()], ['D'])
+        self.assertEqual(len(h.clicks()), 1)
+        self.assertEqual(h.counts, [1])
+
     def test_no_pull_if_banner_outlives_button(self):
         banner = cv2.imread(str(TPL / 'hook_banner.png'))
         height, width = banner.shape[:2]
@@ -94,6 +122,34 @@ class FishingRecoveryTests(unittest.TestCase):
         self.assertTrue(any('落点不在水面' in text for text in h.logs))
         self.assertEqual(len(h.clicks()), 1)
         self.assertLess(h.clock - h.clicks()[0][-1], 2.0)
+
+    def test_settlement_clicks_are_bounded_and_interruptible(self):
+        frames = [self.wait, self.hook, self.hook] + [self.reward] * 20
+        h = FlowHarness(frames).run()
+        self.assertEqual(h.counts, [1])
+        self.assertEqual(len(h.clicks()), 1 + FishingBot.SETTLEMENT_MAX_CLICKS)
+        self.assertLess(h.i, len(frames))
+
+        def stop_after_first_click(h):
+            if len(h.clicks()) == 2:
+                h.bot.stop()
+
+        h = FlowHarness(frames, sleep_hook=stop_after_first_click).run()
+        self.assertEqual(len(h.clicks()), 2)
+        self.assertTrue(h.bot.stop_flag)
+        with mock.patch.object(FishingBot, '_click', side_effect=[True, False]) as click:
+            h = FlowHarness(frames).run()
+        self.assertEqual(click.call_count, 2)
+        self.assertEqual(h.counts, [1])
+
+    def test_ocr_only_reward_counts_but_never_clicks(self):
+        frames = [self.wait, self.hook, self.hook] + [self.reward] * 3
+        with mock.patch.object(FishingRecognizer, '_success_ocr', return_value=True) as ocr, \
+             mock.patch.object(FishingRecognizer, 'SUCCESS_TH', 1.1):
+            h = FlowHarness(frames).run()
+        self.assertEqual(h.counts, [1])
+        self.assertEqual(ocr.call_count, 1)
+        self.assertEqual(len(h.clicks()), 1)
 
     def test_never_stuck_after_reward(self):
         prefix = [self.ready] * 2 + [self.wait] * 2 + [self.hook] * 2

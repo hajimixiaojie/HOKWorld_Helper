@@ -42,6 +42,9 @@ class FishingBot:
     MIN_CAST_CAMERA_STEP_PX = 30
     HOOK_RETRY_WINDOW_S = 0.36
     BACKGROUND_CAST_RETRY_HOLD_S = 0.22
+    SETTLEMENT_MAX_CLICKS = 6
+    SETTLEMENT_CLICK_GAP_S = 0.05
+    SETTLEMENT_WINDOW_S = 1.5
 
     def __init__(self, log=print, on_count=lambda n: None, debug=True) -> None:
         self.rec = FishingRecognizer()
@@ -143,11 +146,9 @@ class FishingBot:
 
     _VK = {"1": 0x31, "4": 0x34, "A": 0x41, "D": 0x44, "W": 0x57, "S": 0x53, "F": 0x46}
 
-
-
+    QTE_POLL_S = 0.008
     TAP_DOWN_S = 0.012
-    TAP_GAP = (0.006, 0.022)
-
+    TAP_GAP = (0.006, 0.010)
 
     def _press_key(self, k: str) -> bool:
         vk = self._VK.get(k.upper())
@@ -468,6 +469,7 @@ class FishingBot:
         counted = False
         end_streak = 0
         settle_streak = 0
+        settle_clicks_left = 0
         disc_key = None
         disc_last_seen = 0.0
         rapid_key = None
@@ -480,7 +482,7 @@ class FishingBot:
         self._last_cast_error = None
         with GameCapture(hwnd) as sct:
           try:
-            while self.caught < count and not self.stop_flag:
+            while not self.stop_flag and (self.caught < count or settle_clicks_left > 0):
                 if not self._foreground_ok(hwnd):
                     break
                 frame = self._grab(sct, hwnd)
@@ -494,6 +496,7 @@ class FishingBot:
                     break
                 if frame is None:
                     hook_retry_until = None
+                    settle_clicks_left = 0
                     self._sleep(0.1)
                     continue
                 frame = normalize(frame)
@@ -509,8 +512,35 @@ class FishingBot:
                         self._sleep(0.05)
                         continue
 
-                # 有明确的钓鱼按钮时跳过高开销的结算模板匹配，优先处理短促的咬钩提示。
+                # 上钩横幅可能残留。溜鱼时优先响应当前帧的方向提示，未命中再匹配结算。
+                if phase == "FIGHTING" and state not in ("FISHING_READY", "WAITING_FOR_BITE"):
+                    end_streak = 0
+                    dk = self.rec.qte_disc(frame)
+                    if dk is not None:
+                        rapid_key = None
+                        if dk != disc_key and self._press_key(dk):
+                            disc_key = dk
+                            self.log(f"QTE 按键:{dk}")
+                        disc_last_seen = now
+                        last_progress = now
+                        self._sleep(self.QTE_POLL_S)
+                        continue
+                    if disc_key is not None and now - disc_last_seen > DISC_GRACE_S:
+                        disc_key = None
+
+                    key = self.rec.qte_key(frame)
+                    if key is not None:
+                        disc_key = None
+                        if key != rapid_key:
+                            self.log(f"快速连点:{key}")
+                        rapid_key = key
+                        self._tap(key)
+                        last_progress = now
+                        continue
+                    rapid_key = None
+
                 if state == "UNKNOWN" and self.rec.is_record_screen(frame):
+                    settle_clicks_left = 0
                     if not record_episode:
                         record_episode = True
                         record_episode_presses = 0
@@ -737,10 +767,11 @@ class FishingBot:
                         pulled = False
                         phase = "SETTLEMENT"
                         settle_streak = 0
+                        settle_clicks_left = self.SETTLEMENT_MAX_CLICKS if state == "UNKNOWN" else 0
                         disc_key = None
                         rapid_key = None
                         last_progress = now
-                        self._sleep(0.15)
+                        self._sleep(self.SETTLEMENT_CLICK_GAP_S)
                         continue
                     if state in ("FISHING_READY", "WAITING_FOR_BITE"):
                         end_streak += 1
@@ -756,33 +787,6 @@ class FishingBot:
                             last_progress = now
                         self._sleep(0.03)
                         continue
-                    end_streak = 0
-
-                    dk = self.rec.qte_disc(frame)
-                    if dk is not None:
-                        rapid_key = None
-                        if dk != disc_key and self._press_key(dk):
-                            disc_key = dk
-                            self.log(f"QTE 按键:{dk}")
-                        disc_last_seen = now
-                        last_progress = now
-                        self._sleep(0.02)
-                        continue
-                    if disc_key is not None and now - disc_last_seen > DISC_GRACE_S:
-                        disc_key = None
-
-                    key, rapid = self.rec.qte_prompt(frame)
-                    if key is not None and rapid:
-                        if disc_key is not None:
-                            disc_key = None
-                        if key != rapid_key:
-                            self.log(f"快速连点:{key}")
-                        rapid_key = key
-                        self._tap(key)
-                        last_progress = now
-                        continue
-                    rapid_key = None
-
                     if now - last_progress > FIGHT_TIMEOUT_S:
                         self.log("✗ 脱钩(超时),重抛")
                         pulled = False
@@ -792,10 +796,21 @@ class FishingBot:
                         rapid_key = None
                         self._sleep(0.03)
                         continue
-                    self._sleep(0.03)
+                    self._sleep(self.QTE_POLL_S if state == "UNKNOWN" else 0.03)
                     continue
 
                 if phase == "SETTLEMENT":
+                    # Recheck each fresh frame; OCR alone must never trigger a click.
+                    if settle_clicks_left:
+                        if (state == "UNKNOWN" and now - last_progress <= self.SETTLEMENT_WINDOW_S
+                                and self.rec.is_success(frame, allow_ocr=False)
+                                and self._click(hwnd, (0.5, 0.5))):
+                            settle_clicks_left -= 1
+                            self._sleep(self.SETTLEMENT_CLICK_GAP_S)
+                            continue
+                        settle_clicks_left = 0
+                        if self.caught >= count:
+                            break
                     if state in ("FISHING_READY", "WAITING_FOR_BITE"):
                         settle_streak += 1
                         if settle_streak >= 2:

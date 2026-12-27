@@ -139,6 +139,46 @@ class FishingRecognitionTests(unittest.TestCase):
         print("[fishing recognition] 33-case matrix OK; category count="
               f"{ {k: len(v) for k, v in seen.items()} }")
 
+    def test_rapid_survives_resampling_dimming_and_larger_bright_objects(self):
+        if not self.available:
+            self.skipTest(support.missing_sample_reason())
+        for tail, key, x, y in [('20-38-27', 'D', 767, 250), ('20-38-33', 'A', 643, 303)]:
+            frame = normalize(support.imread(support.find_sample(tail)))
+            clutter = frame.copy()
+            clutter[150:185, 1100:1135] = 240
+            cases = {
+                'resampled': cv2.resize(frame, (1440, 810), interpolation=cv2.INTER_AREA),
+                'dim': cv2.convertScaleAbs(frame, alpha=0.70),
+                'blur': cv2.GaussianBlur(frame, (5, 5), 0),
+                'clutter': clutter,
+            }
+            patch = frame[y - 50:y + 100, x - 140:x + 140]
+            for scale in (0.75, 1.3):
+                scaled = cv2.resize(patch, None, fx=scale, fy=scale)
+                canvas = np.full_like(frame, 45)
+                h, w = scaled.shape[:2]
+                canvas[160:160 + h, 900:900 + w] = scaled
+                cases[f'ui_{scale}'] = canvas
+            for case, img in cases.items():
+                with self.subTest(key=key, case=case):
+                    self.assertIsNone(self.rec.qte_disc(img))
+                    self.assertEqual(self.rec.qte_prompt(img), (key, True))
+
+    def test_rapid_rejects_missing_text_missing_key_and_conflicting_prompts(self):
+        if not self.available:
+            self.skipTest(support.missing_sample_reason())
+        d = normalize(support.imread(support.find_sample('20-38-27')))
+        a = normalize(support.imread(support.find_sample('20-38-33')))
+        for frame, x, y in [(d, 767, 250), (a, 643, 303)]:
+            only_key = np.full_like(frame, 45)
+            only_key[y:y + 23, x:x + 23] = frame[y:y + 23, x:x + 23]
+            self.assertIsNone(self.rec.qte_key(only_key))
+            only_text = frame.copy()
+            only_text[y - 2:y + 25, x - 2:x + 25] = 45
+            self.assertIsNone(self.rec.qte_key(only_text))
+        d[300:350, 1000:1160] = a[290:340, 630:790]
+        self.assertIsNone(self.rec.qte_key(d))
+
     def test_actual_scores_and_thresholds_are_unified(self):
         if not getattr(self, "available", True):
             return

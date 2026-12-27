@@ -79,9 +79,8 @@ class FishingFlowTests(unittest.TestCase):
         # After the cast delay, a non-ready frame stops the click (stale class cannot be used).
         h = support.FlowHarness([self.READY, self.WAIT]).run()
         self.assertEqual(h.clicks(), [])
-        # Normal cycle: exactly one cast click + one hook click, both at CLICK_POINT.
-        h = support.FlowHarness([self.READY, self.READY, self.WAIT, self.WAIT,
-                                 self.HOOK, self.HOOK, self.SUCC, self.SUCC]).run()
+        # A single reward frame is not enough to start skipping.
+        h = support.FlowHarness(self._pref() + [self.SUCC, self.READY]).run()
         self.assertEqual(h.bot.caught, 1)
         self.assertEqual(len(h.clicks()), 2)
         for c in h.clicks():
@@ -125,14 +124,25 @@ class FishingFlowTests(unittest.TestCase):
         h = support.FlowHarness(self._pref() + [self.RD, self.BLANK, self.RA, self.SUCC]).run()
         self.assertEqual([a[1] for a in h.keys()], ["D", "A"])
 
-    def test_count_once_and_normal_settlement_has_no_extra_click_or_f(self):
-        if not getattr(self, "available", True):
-            return
-        h = support.FlowHarness(self._pref() + [self.SUCC] * 20).run()
-        self.assertEqual(h.bot.caught, 1)
+    def test_final_normal_settlement_clicks_only_while_confirmed(self):
+        if not self.available:
+            self.skipTest(support.missing_sample_reason())
+        h = support.FlowHarness(self._pref() + [self.SUCC] * 4 + [self.READY] * 3).run()
         self.assertEqual(h.counts, [1])
-        self.assertEqual(len(h.clicks()), 2)   # cast + hook only, settlement sends no click
-        self.assertEqual([a for a in h.keys() if a[1] == "F"], [])
+        self.assertEqual([c[1:3] for c in h.clicks()], [CLICK_POINT] * 2 + [(0.5, 0.5)] * 3)
+        self.assertEqual(h.keys(), [])
+        self.assertEqual(h.i, len(self._pref()) + 5)
+
+    def test_settlement_stops_on_lost_frame_or_record(self):
+        if not self.available:
+            self.skipTest(support.missing_sample_reason())
+        for name, gap in [('black', self.BLANK), ('missing', None), ('record', self.REC),
+                          ('waiting', self.WAIT), ('hook', self.HOOK), ('no_reward', self.RD)]:
+            with self.subTest(gap=name):
+                h = support.FlowHarness(self._pref() + [self.SUCC] * 2 + [gap, self.SUCC], count=2).run()
+                self.assertEqual(h.counts, [1])
+                self.assertEqual([c[1:3] for c in h.clicks()], [CLICK_POINT] * 2 + [(0.5, 0.5)])
+                self.assertEqual([k[1] for k in h.keys()], ['F'] if name == 'record' else [])
 
     def test_personal_record_f_deduped_and_bounded(self):
         if not getattr(self, "available", True):
@@ -158,14 +168,14 @@ class FishingFlowTests(unittest.TestCase):
         h = support.FlowHarness(seq, count=2).run()
         self.assertEqual(h.bot.caught, 2)
         self.assertEqual(h.counts, [1, 2])
-        self.assertEqual(len(h.clicks()), 4)   # 2 casts + 2 hook pulls
+        self.assertEqual([c[1:3] for c in h.clicks()], [CLICK_POINT] * 2 + [(0.5, 0.5)] + [CLICK_POINT] * 2)
         self.assertTrue(any("抛竿(目标 2/2)" in x for x in h.logs))
         # goal reached: stop at exactly count, never a third cast
         h1 = support.FlowHarness([self.READY, self.READY, self.WAIT, self.WAIT,
                                   self.HOOK, self.HOOK, self.SUCC, self.SUCC,
                                   self.READY, self.READY], count=1).run()
         self.assertEqual(h1.bot.caught, 1)
-        self.assertEqual(len(h1.clicks()), 2)
+        self.assertEqual([c[1:3] for c in h1.clicks()], [CLICK_POINT] * 2 + [(0.5, 0.5)])
         self.assertFalse(any("目标 2/1" in x for x in h1.logs))
 
     def test_simulated_level_cap_and_invalid_spot(self):
